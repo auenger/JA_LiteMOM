@@ -4,7 +4,7 @@ from datetime import date, datetime
 from decimal import Decimal
 from typing import Optional
 
-from sqlalchemy import Boolean, Date, DateTime, ForeignKey, JSON, Numeric, String, Text, UniqueConstraint
+from sqlalchemy import Boolean, Date, DateTime, ForeignKey, JSON, LargeBinary, Numeric, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from .database import Base
@@ -416,6 +416,11 @@ class Bottle(Base, TimestampMixin):
 
     coder: Mapped[User] = relationship(foreign_keys=[coded_by])
     inspection_lines: Mapped[list["InspectionDocumentLine"]] = relationship(back_populates="bottle", lazy="selectin")
+    scrap_report_lines: Mapped[list["ScrapReportLine"]] = relationship(lazy="selectin")
+
+    @property
+    def scrap_report_id(self) -> Optional[int]:
+        return self.scrap_report_lines[0].report_id if self.scrap_report_lines else None
 
     @property
     def inspection_document_status(self) -> str:
@@ -427,6 +432,60 @@ class Bottle(Base, TimestampMixin):
         return line.document.document_no if line else None
 
 
+class ScrapReportDailyCounter(Base):
+    __tablename__ = "scrap_report_daily_counters"
+
+    report_date: Mapped[date] = mapped_column(Date, primary_key=True)
+    last_number: Mapped[int] = mapped_column(default=0)
+
+
+class ScrapReport(Base, TimestampMixin):
+    __tablename__ = "scrap_reports"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    report_no: Mapped[str] = mapped_column(String(80), unique=True)
+    source_id: Mapped[int] = mapped_column(ForeignKey("bottle_sources.id"), index=True)
+    source_name: Mapped[str] = mapped_column(String(160))
+    date_from: Mapped[date] = mapped_column(Date)
+    date_to: Mapped[date] = mapped_column(Date)
+    report_date: Mapped[date] = mapped_column(Date)
+    quantity: Mapped[int] = mapped_column()
+    filters: Mapped[dict] = mapped_column(JSON)
+    created_by: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    creator_name: Mapped[str] = mapped_column(String(80))
+    # Freeze the exported Word, including signatures, for repeat downloads.
+    word_content: Mapped[bytes] = mapped_column(LargeBinary, deferred=True)
+    lines: Mapped[list["ScrapReportLine"]] = relationship(order_by="ScrapReportLine.sequence", cascade="all, delete-orphan")
+    cancellation: Mapped[Optional["ScrapReportCancellation"]] = relationship(uselist=False, lazy="selectin", cascade="all, delete-orphan")
+
+    @property
+    def status(self) -> str:
+        return "VOID" if self.cancellation else "ACTIVE"
+
+
+class ScrapReportLine(Base):
+    __tablename__ = "scrap_report_lines"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    report_id: Mapped[int] = mapped_column(ForeignKey("scrap_reports.id"), index=True)
+    # A database constraint also protects simultaneous/retried generation.
+    bottle_id: Mapped[int] = mapped_column(ForeignKey("bottles.id"), unique=True)
+    sequence: Mapped[int] = mapped_column()
+    snapshot: Mapped[dict] = mapped_column(JSON)
+
+
+class ScrapReportCancellation(Base):
+    __tablename__ = "scrap_report_cancellations"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    report_id: Mapped[int] = mapped_column(ForeignKey("scrap_reports.id"), unique=True)
+    # Keep historical details while removing the active bottle reservations.
+    bottle_snapshots: Mapped[list[dict]] = mapped_column(JSON)
+    created_by: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    operator_name: Mapped[str] = mapped_column(String(80))
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+
 class InspectionDocument(Base, TimestampMixin):
     __tablename__ = "inspection_documents"
 
@@ -434,6 +493,7 @@ class InspectionDocument(Base, TimestampMixin):
     document_no: Mapped[str] = mapped_column(String(40), unique=True, index=True)
     inspection_date: Mapped[date] = mapped_column(Date, index=True)
     generation_dates: Mapped[list[str]] = mapped_column(JSON, default=list)
+    generation_spec_ids: Mapped[Optional[list[int]]] = mapped_column(JSON, nullable=True)
     source_id: Mapped[Optional[int]] = mapped_column(ForeignKey("bottle_sources.id"), nullable=True, index=True)
     customer_name: Mapped[str] = mapped_column(String(160), default="")
     inspector_id: Mapped[Optional[int]] = mapped_column(ForeignKey("users.id"), nullable=True)
@@ -580,6 +640,26 @@ class InspectionDocumentLine(Base):
     unverified_record: Mapped[Optional["UnverifiedBottle"]] = relationship(back_populates="inspection_line", uselist=False, lazy="selectin")
 
     @property
+    def stock_bottle(self) -> Optional["Bottle"]:
+        line = self
+        seen = set()
+        while line is not None and line.id not in seen:
+            seen.add(line.id)
+            if line.bottle is not None:
+                return line.bottle
+            line = line.source_line
+        return None
+
+    @property
+    def stock_bottle_id(self) -> Optional[int]:
+        return self.stock_bottle.id if self.stock_bottle else None
+
+    @property
+    def stock_zone(self) -> Optional[str]:
+        bottle = self.stock_bottle
+        return "OUTBOUND" if bottle and bottle.outbound_id else (bottle.zone if bottle else None)
+
+    @property
     def is_unverified(self) -> bool:
         return bool(self.unverified_record and self.unverified_record.status in ("PENDING", "RETRYING"))
 
@@ -722,10 +802,15 @@ class BottleOutboundLine(Base):
     bad_adjustment_quantity: Mapped[int] = mapped_column(default=0)
     temporary_quantity: Mapped[int] = mapped_column(default=0)
     scrap_quantity: Mapped[int] = mapped_column(default=0)
+    inspected_scrap_quantity: Mapped[int] = mapped_column(default=0)
     spec: Mapped[BottleSpec] = relationship()
     allocations: Mapped[list["BottleOutboundAllocation"]] = relationship(
         cascade="all, delete-orphan", lazy="selectin", back_populates="line"
     )
+
+    @property
+    def temporary_scrap_quantity(self) -> int:
+        return self.scrap_quantity - self.inspected_scrap_quantity
 
     @property
     def spec_name(self) -> str:
@@ -794,6 +879,7 @@ class BottleInventoryAdjustment(Base, TimestampMixin):
     source_id: Mapped[Optional[int]] = mapped_column(ForeignKey("bottle_sources.id"), nullable=True, index=True)
     spec_id: Mapped[int] = mapped_column(ForeignKey("bottle_specs.id"), index=True)
     zone: Mapped[str] = mapped_column(String(20), index=True)
+    scrap_stock_kind: Mapped[str] = mapped_column(String(20), default="TEMPORARY")
     quantity: Mapped[int] = mapped_column()
     note: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     created_by: Mapped[int] = mapped_column(ForeignKey("users.id"))
@@ -911,6 +997,25 @@ class MaterialDailyLog(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
 
+class MaterialDailyLogCorrection(Base):
+    __tablename__ = "material_daily_log_corrections"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    log_id: Mapped[int] = mapped_column(ForeignKey("material_daily_logs.id"), index=True)
+    old_business_date: Mapped[date] = mapped_column(Date)
+    business_date: Mapped[date] = mapped_column(Date)
+    old_inbound_change: Mapped[Decimal] = mapped_column(Numeric(18, 2))
+    inbound_change: Mapped[Decimal] = mapped_column(Numeric(18, 2))
+    old_outbound_change: Mapped[Decimal] = mapped_column(Numeric(18, 2))
+    outbound_change: Mapped[Decimal] = mapped_column(Numeric(18, 2))
+    old_note: Mapped[str] = mapped_column(Text)
+    note: Mapped[str] = mapped_column(Text)
+    balance_after: Mapped[Decimal] = mapped_column(Numeric(18, 2))
+    created_by: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    operator_name: Mapped[str] = mapped_column(String(80))
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+
 class MenuConfiguration(Base):
     __tablename__ = "menu_configuration"
 
@@ -925,3 +1030,46 @@ class ApplicationMigration(Base):
     __tablename__ = "application_migrations"
     key: Mapped[str] = mapped_column(String(100), primary_key=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+
+class FactoryTwinConfiguration(Base, TimestampMixin):
+    __tablename__ = "factory_twin_configurations"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    anchor_date: Mapped[date] = mapped_column(Date)
+    entries: Mapped[list] = mapped_column(JSON, default=list)
+    mapping: Mapped[dict] = mapped_column(JSON, default=dict)
+    version: Mapped[int] = mapped_column(default=1)
+    updated_by: Mapped[int] = mapped_column(ForeignKey("users.id"))
+
+
+class FactoryTwinConfigurationLog(Base):
+    __tablename__ = "factory_twin_configuration_logs"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    configuration: Mapped[dict] = mapped_column(JSON)
+    created_by: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+
+class FactoryTwinBottleHistory(Base):
+    """Projection history only; survives coding deletion and never changes stock."""
+    __tablename__ = "factory_twin_bottle_history"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    bottle_id: Mapped[int] = mapped_column(index=True)
+    business_date: Mapped[date] = mapped_column(Date, index=True)
+    old_state: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
+    new_state: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+
+class FactoryTwinDocumentHistory(Base):
+    __tablename__ = "factory_twin_document_history"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    entity: Mapped[str] = mapped_column(String(40), index=True)
+    record_id: Mapped[int] = mapped_column(index=True)
+    business_date: Mapped[date] = mapped_column(Date, index=True)
+    old_state: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
+    new_state: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)

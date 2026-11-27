@@ -1,3 +1,5 @@
+import { inventoryFormulaText, type InventoryBalanceFormula } from './inventoryFormula'
+
 export interface InventoryImageRow {
   category_label: string
   category_first: boolean
@@ -8,6 +10,7 @@ export interface InventoryImageRow {
   summary: number
 }
 export interface InventoryImageCard {
+  summary_formula?: InventoryBalanceFormula
   title: string
   summaryLabel: string
   rows: InventoryImageRow[]
@@ -52,7 +55,10 @@ export async function renderInventoryImage(report: InventoryImageReport): Promis
   }
   const sourceLines = wrap(`公司：${report.source}`, width - padding * 2)
   const headingHeight = 96 + sourceLines.length * 24
-  const height = headingHeight + report.cards.reduce((sum, card) => sum + cardHeader + headerHeight + (card.rows.length + 1) * rowHeight + gap, 0) + 38
+  const formulaLinesByCard = new Map(report.cards.map(card => [card, card.summary_formula ? wrap(`结余公式（期初 + 入库 − 出库 + 盘点调整）：${inventoryFormulaText(card.summary_formula)}`, tableWidth - 32) : []]))
+  const formulaLines = (card: InventoryImageCard) => formulaLinesByCard.get(card) || []
+  const formulaHeight = (card: InventoryImageCard) => formulaLines(card).length ? formulaLines(card).length * 24 + 8 : 0
+  const height = headingHeight + report.cards.reduce((sum, card) => sum + cardHeader + formulaHeight(card) + headerHeight + (card.rows.length + 1) * rowHeight + gap, 0) + 38
   const scale = Math.min(2, 16000 / Math.max(width, height), Math.sqrt(24000000 / (width * height)))
   if (scale < 0.65) throw new Error('数据较多，请按卡片复制或缩小查询区间后重试')
   canvas.width = Math.ceil(width * scale); canvas.height = Math.ceil(height * scale)
@@ -80,6 +86,12 @@ export async function renderInventoryImage(report: InventoryImageReport): Promis
     ctx.fillStyle = '#202329'; ctx.font = `bold 21px ${font}`
     ctx.fillText(card.title, padding + 16, y + cardHeader / 2)
     y += cardHeader
+    if (card.summary_formula) {
+      ctx.fillStyle = '#ffffff'; ctx.fillRect(padding, y, tableWidth, formulaHeight(card))
+      ctx.fillStyle = '#555b63'; ctx.font = `16px ${font}`
+      formulaLines(card).forEach((line, index) => ctx.fillText(line, padding + 16, y + 12 + index * 24))
+      y += formulaHeight(card)
+    }
     let x = padding
     const headers = ['状态', '钢瓶规格', ...report.columns.map(column => column.label), card.summaryLabel]
     headers.forEach((label, i) => { cell(label, x, y, widths[i], headerHeight, '#eef0f3', true, i < 2); x += widths[i] })

@@ -3,3 +3,7 @@ services:
     image: ailitewms-backend:${RELEASE_ID}
   frontend:
     image: ailitewms-frontend:${RELEASE_ID}
+    # Shared static site: preserve these mounts when deploying WMS.
+    volumes:
+      - /opt/teacher-puppet:/srv/teacher-puppet:ro
+      - /opt/teacher-puppet/nginx/default.conf:/etc/nginx/conf.d/default.conf:ro

@@ -11,6 +11,7 @@ import GameIcon from '../components/GameIcon.vue'
 import PageHeader from '../components/PageHeader.vue'
 import StatusTag from '../components/StatusTag.vue'
 import TablePagination from '../components/TablePagination.vue'
+import BottleSpecFilter from '../components/BottleSpecFilter.vue'
 
 const route = useRoute()
 const today = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date())
@@ -93,6 +94,10 @@ const rejectionText = ref('')
 const editLineDialog = ref(false)
 const editingLineId = ref<number | null>(null)
 const savingLine = ref(false)
+const qualitySaving = ref<number | null>(null)
+const canChangeQuality = computed(() => has('inspection:create') || has('bottle_lifecycle:update'))
+const lineSpecName = (row:any) => specs.value.find(spec => spec.id === row.spec_id)?.name || '未填写规格'
+const isReportEligible = (line:any) => !line.is_unverified && (line.inspection_result || 'GOOD') === 'GOOD'
 const lineForm = reactive({ body_code: '', manufacture_date: '', manufacturer: '', volume: 0, next_inspection_date: '' as string | null, spec_id: undefined as number | undefined })
 const originalManufactureDate = ref<string | null>(null)
 watch(() => lineForm.manufacture_date, (value) => {
@@ -106,6 +111,8 @@ const pageSize = ref(20)
 const total = ref(0)
 const dateRange = ref<[string, string] | null>(null)
 const generateDialog = ref(false)
+const generationCustomerId = ref<number | undefined>()
+const generationSpecIds = ref<number[]>([])
 const generateMonth = ref((typeof route.query.date === 'string' ? route.query.date : today).slice(0, 7))
 type GenerationDay = { date: string; quantity: number; customer_count: number; generated: boolean; selectable: boolean }
 const generationDays = ref<GenerationDay[]>([])
@@ -121,10 +128,12 @@ async function loadGenerationDates() {
   chosenDates.value = []
   generationDocumentDate.value = ''
   generationDays.value = []
-  generationDatesLoading.value = true
+  generationDatesLoading.value = false
   generationDatesError.value = false
+  if (!generationCustomerId.value) return
+  generationDatesLoading.value = true
   try {
-    const { data } = await api.get('/inspection-documents/generation-dates', { params: { month: generateMonth.value } })
+    const { data } = await api.get('/inspection-documents/generation-dates', { params: { month: generateMonth.value, customer_id: generationCustomerId.value, spec_ids: generationSpecIds.value.length ? generationSpecIds.value : undefined }, paramsSerializer: { indexes: null } })
     if (serial === generationRequestSerial) generationDays.value = data
   } catch (err) {
     if (serial === generationRequestSerial) { generationDatesError.value = true; ElMessage.error(errorMessage(err)) }
@@ -134,7 +143,7 @@ function openGenerateDialog() {
   generateDialog.value = true
   loadGenerationDates()
 }
-watch(generateMonth, () => { if (generateDialog.value) loadGenerationDates() })
+watch([generateMonth, generationCustomerId, generationSpecIds], () => { if (generateDialog.value) loadGenerationDates() }, { deep: true })
 function sourceDatesText(document: any) {
   return (document.source_dates || [document.inspection_date]).join('、')
 }
@@ -253,6 +262,7 @@ async function openDocument(row: any) {
 }
 
 async function generate() {
+  if (!generationCustomerId.value) return ElMessage.warning('请先选择客户')
   if (!chosenDates.value.length) return ElMessage.warning('请选择需要合并生成的数据日期')
   if (!generationDocumentDate.value) return ElMessage.warning('请选择检验单日期')
   generating.value = true
@@ -260,11 +270,13 @@ async function generate() {
     const { data } = await api.post('/inspection-documents/generate', {
       inspection_dates: [...chosenDates.value].sort(),
       document_date: generationDocumentDate.value,
+      customer_id: generationCustomerId.value,
+      spec_ids: generationSpecIds.value.length ? [...generationSpecIds.value] : null,
     })
     generateDialog.value = false
     await load()
     await openDocument(data[0])
-    ElMessage.success(`已按客户合并生成 ${data.length} 张检验单，共 ${data.reduce((sum: number, document: any) => sum + document.total_quantity, 0)} 只钢瓶`)
+    ElMessage.success(`已为 ${data[0].customer_name} 生成检验单，共 ${data[0].total_quantity} 只钢瓶`)
   } catch (err) {
     ElMessage.error(errorMessage(err))
     await loadGenerationDates()
@@ -376,6 +388,21 @@ async function saveLine() {
   } catch (err) { ElMessage.error(errorMessage(err)) } finally { savingLine.value = false }
 }
 
+async function changeLineQuality(row:any,zone:'BAD'|'SCRAP') {
+  if (!selected.value || qualitySaving.value !== null) return
+  const label = zone === 'BAD' ? '不良品库' : '报废库'
+  const documentId = selected.value.id
+  try {
+    await ElMessageBox.confirm(`确认将钢瓶 ${row.body_code} 转入${label}？原检验单明细、序号和追溯关系保留，关联有效检验单的结果同步为不合格，之后不再导出该瓶的合格报告；已下载的报告需重新处理。`, '确认质量变更', { type:'warning',confirmButtonText:'确认转入',cancelButtonText:'取消' })
+    qualitySaving.value = row.id
+    const {data}=await api.put(`/inspection-documents/${documentId}/lines/${row.id}/quality`,{zone,expected_zone:row.stock_zone})
+    if(selected.value?.id===documentId)selected.value=data
+    ElMessage.success(`已转入${label}`)
+    await load()
+  } catch(err) { if(err!=='cancel' && err!=='close')ElMessage.error(errorMessage(err)) }
+  finally { qualitySaving.value=null }
+}
+
 async function syncLines() {
   if (!selected.value) return
   syncing.value = true
@@ -475,7 +502,7 @@ function openXlsExportDialog(mode: ExportMode) {
   if (!selected.value.customer_name) return ElMessage.warning('请先统一设置客户/充装单位')
   if (!selected.value.inspector_name) return ElMessage.warning('请先统一设置检验人员')
   xlsExportMode.value = mode
-  const lines = selected.value.lines.filter((line: any) => mode === 'full' || (mode === 'unverified' ? line.is_unverified : !line.is_unverified))
+  const lines = selected.value.lines.filter((line: any) => mode === 'full' || (mode === 'unverified' ? line.is_unverified : isReportEligible(line)))
   xlsExportDate.value = previousExportDate(`xls:${mode}`, lines)
   xlsExportDialog.value = true
 }
@@ -484,7 +511,7 @@ async function exportXls() {
   if (!selected.value || !xlsExportDate.value) return ElMessage.warning('请选择检验日期')
   exporting.value = true
   try {
-    const verifiedLines = selected.value.lines.filter((item: any) => !item.is_unverified)
+    const verifiedLines = selected.value.lines.filter((item: any) => isReportEligible(item))
     const unverifiedLines = selected.value.lines.filter((item: any) => item.is_unverified)
 
     if (xlsExportMode.value === 'full') {
@@ -530,7 +557,7 @@ async function exportReceiptWord() {
 async function openWordDialog() {
   if (!selected.value) return
   if (!selected.value.customer_name) return ElMessage.warning('请先统一设置客户/充装单位')
-  wordReportDate.value = previousExportDate('word:all', selected.value.lines.filter((line: any) => !line.is_unverified))
+  wordReportDate.value = previousExportDate('word:all', selected.value.lines.filter((line: any) => isReportEligible(line)))
   wordDialog.value = true
   wordTemplatesLoading.value = true
   try {
@@ -608,8 +635,8 @@ async function exportWordReports() {
       link.remove()
       window.setTimeout(() => URL.revokeObjectURL(url), 1000)
     }
-    const quantity = selected.value.lines.filter((item: any) => !item.is_unverified).length
-    selected.value.lines.forEach((line: any) => { if (!line.is_unverified) line.inspection_time = wordReportDate.value })
+    const quantity = selected.value.lines.filter((item: any) => isReportEligible(item)).length
+    selected.value.lines.forEach((line: any) => { if (isReportEligible(line)) line.inspection_time = wordReportDate.value })
     selected.value.export_dates['word:all'] = wordReportDate.value
     wordDialog.value = false
     const numbers = (data.reports as { report_number: number }[]).map((item) => String(item.report_number).padStart(3, '0')).join('、')
@@ -621,11 +648,11 @@ function openSingleReportDialog(row: any | null = null) {
   if (!selected.value) return
   if (!selected.value.customer_name) return ElMessage.warning('请先统一设置客户/充装单位')
   if (row?.is_unverified) return ElMessage.warning('被上游驳回的钢瓶不能导出单瓶检测报告')
-  if (!row && !selected.value.lines.some((line: any) => !line.is_unverified)) return ElMessage.warning('检验单中没有未被上游驳回的钢瓶')
+  if (!row && !selected.value.lines.some((line: any) => isReportEligible(line))) return ElMessage.warning('检验单中没有未被上游驳回的钢瓶')
   singleReportTarget.value = row
   singleReportDate.value = row
     ? previousExportDate(`bottle:${row.id}`, [row])
-    : previousExportDate('bottle:all', selected.value.lines.filter((line: any) => !line.is_unverified))
+    : previousExportDate('bottle:all', selected.value.lines.filter((line: any) => isReportEligible(line)))
   singleReportDialog.value = true
 }
 
@@ -638,7 +665,7 @@ async function confirmSingleReportExport() {
 async function exportSingleReports(reportDate: string) {
   if (!selected.value) return
   if (!selected.value.customer_name) return ElMessage.warning('请先统一设置客户/充装单位')
-  const eligibleCount = selected.value.lines.filter((item: any) => !item.is_unverified).length
+  const eligibleCount = selected.value.lines.filter((item: any) => isReportEligible(item)).length
   if (!eligibleCount) return ElMessage.warning('检验单中没有未被上游驳回的钢瓶')
   exportingSingleReports.value = true
   try {
@@ -655,7 +682,7 @@ async function exportSingleReports(reportDate: string) {
     link.click()
     link.remove()
     window.setTimeout(() => URL.revokeObjectURL(url), 1000)
-    selected.value.lines.forEach((line: any) => { if (!line.is_unverified) line.inspection_time = reportDate })
+    selected.value.lines.forEach((line: any) => { if (isReportEligible(line)) line.inspection_time = reportDate })
     selected.value.export_dates['bottle:all'] = reportDate
     singleReportDialog.value = false
     ElMessage.success(`已生成 ${eligibleCount} 份未被驳回钢瓶的单瓶检测报告，保存在 ZIP 压缩包中`)
@@ -706,34 +733,43 @@ onMounted(async () => {
 
 <template>
   <div>
-    <PageHeader title="钢瓶检验单" description="选择同月多个未生成日期，按客户合并生成检验单；钢瓶仍属于良品库存并可出库。">
+    <PageHeader title="钢瓶检验单" description="先选择客户和瓶子规格，再选择同月数据日期，生成该客户的检验单；同一日期可分别为不同客户生成。">
       <el-button v-if="has('inspection_documents:create')" type="primary" :loading="generating" @click="openGenerateDialog"><GameIcon name="plus" />生成检验单</el-button>
       <el-button v-if="has('inspection_documents:create')" :icon="UploadFilled" @click="openImportDialog">导入历史检验单</el-button>
     </PageHeader>
 
     <el-dialog v-model="generateDialog" title="按客户合并生成检验单" width="min(680px, 94vw)" :close-on-click-modal="false" :close-on-press-escape="!generating" :show-close="!generating">
+      <el-form label-position="top">
+        <el-form-item label="第一步：选择客户/供瓶单位">
+          <el-select v-model="generationCustomerId" filterable clearable :disabled="generating" placeholder="请先选择客户" class="generation-customer">
+            <el-option v-for="source in sources.filter(item => item.is_active)" :key="source.id" :label="source.name" :value="source.id" />
+          </el-select>
+        </el-form-item>
+        <el-form-item label="瓶子规格（可多选或全选）"><BottleSpecFilter class="generation-spec" v-model="generationSpecIds" :specs="specs" :disabled="generating" /><small class="muted">未选择时查询全部规格；日期数量和最终生成范围使用相同规格条件。</small></el-form-item>
+      </el-form>
       <div class="generation-toolbar">
-        <el-date-picker v-model="generateMonth" type="month" value-format="YYYY-MM" :clearable="false" :disabled="generating" />
+        <el-date-picker v-model="generateMonth" type="month" value-format="YYYY-MM" :clearable="false" :disabled="generating || !generationCustomerId" />
         <el-button :disabled="generationDatesLoading || generating || !availableDays.length" @click="chosenDates = availableDays.map(day => day.date)">全选未生成日期</el-button>
         <el-button :disabled="generating || !chosenDates.length" @click="chosenDates = []">清空</el-button>
       </div>
-      <p class="muted">第一步选择要合并的良品数据日期。同一客户的多天数据合并为一张检验单，单内序号从 1 开始。</p>
-      <div v-loading="generationDatesLoading" class="generation-calendar">
+      <p class="muted">第二步选择该客户要合并的数据日期。数量仅统计尚未进入有效检验单的良品钢瓶；其他客户的检验单不占用这些日期。</p>
+      <div v-if="generationCustomerId" v-loading="generationDatesLoading" class="generation-calendar">
         <el-checkbox-group v-model="chosenDates" class="generation-days" :disabled="generating">
           <el-checkbox v-for="day in generationDays" :key="day.date" :value="day.date" :disabled="!day.selectable" border>
             <strong>{{ Number(day.date.slice(-2)) }} 日</strong>
-            <small>{{ day.generated ? '已生成' : day.quantity ? `${day.quantity} 只 · ${day.customer_count} 客户` : '无良品数据' }}</small>
+            <small>{{ day.quantity ? `${day.quantity} 只待生成` : day.generated ? '已生成' : '无良品数据' }}</small>
           </el-checkbox>
         </el-checkbox-group>
       </div>
       <el-alert v-if="!generationDatesLoading && generationDatesError" title="日期加载失败，请重试。" type="error" :closable="false" />
       <el-button v-if="generationDatesError" @click="loadGenerationDates">重新加载</el-button>
-      <el-alert v-else-if="!generationDatesLoading && !availableDays.length" title="该月没有可生成的日期，可切换月份查看。" type="info" :closable="false" />
+      <el-alert v-else-if="!generationCustomerId" title="请先选择客户，再查看该客户的可生成日期。" type="info" :closable="false" />
+      <el-alert v-else-if="!generationDatesLoading && !availableDays.length" title="该客户本月没有可生成的日期，可切换客户或月份查看。" type="info" :closable="false" />
       <div v-if="chosenDates.length" class="generation-document-date">
-        <div><strong>第二步：选择检验单日期</strong><p class="muted">已选 {{ chosenDates.length }} 天数据，共 {{ chosenQuantity }} 只钢瓶。检验单日期将用于单据编号和检验日期。</p></div>
+        <div><strong>第三步：选择检验单日期</strong><p class="muted">已选 {{ chosenDates.length }} 天数据，共 {{ chosenQuantity }} 只钢瓶。检验单日期将用于单据编号和检验日期。</p></div>
         <el-date-picker v-model="generationDocumentDate" type="date" value-format="YYYY-MM-DD" placeholder="选择检验单日期" :disabled="generating" />
       </div>
-      <template #footer><el-button :disabled="generating" @click="generateDialog = false">取消</el-button><el-button type="primary" :loading="generating" :disabled="generationDatesLoading || !chosenDates.length || !generationDocumentDate" @click="generate">按客户合并生成</el-button></template>
+      <template #footer><el-button :disabled="generating" @click="generateDialog = false">取消</el-button><el-button type="primary" :loading="generating" :disabled="generationDatesLoading || !generationCustomerId || !chosenDates.length || !generationDocumentDate" @click="generate">按客户合并生成</el-button></template>
     </el-dialog>
 
     <section class="surface">
@@ -750,7 +786,7 @@ onMounted(async () => {
         <el-table-column prop="created_by_name" label="创建人" width="110" />
         <el-table-column label="操作" width="175"><template #default="{ row }"><el-button link type="primary" @click="openDocument(row)">查看</el-button><el-button link type="primary" @click="openWordCodes(row)">Word 编码</el-button></template></el-table-column>
       </el-table>
-      <EmptyState v-else :title="loading ? '正在加载' : '还没有检验单'" description="选择月份和未生成日期，系统按客户合并良品数据，并按生产日期从近到远排序。" />
+      <EmptyState v-else :title="loading ? '正在加载' : '还没有检验单'" description="先选择客户，再选择月份和数据日期，合并该客户尚未生成检验单的良品数据。" />
       <TablePagination :page="page" :page-size="pageSize" :total="total" @change="pageChanged" />
     </section>
 
@@ -758,43 +794,62 @@ onMounted(async () => {
       <div v-if="!selected" class="detail-loading-placeholder">正在读取检验单明细…</div>
       <template v-else>
       <div class="surface-header detail-header">
-        <div><h2>{{ selected.document_no }}</h2><span class="muted">检验日期 {{ selected.inspection_date }} · 来源日期 {{ sourceDatesText(selected) }} · {{ selected.total_quantity }} 只 · 创建于 {{ timeText(selected.created_at) }}</span></div>
-        <span class="grow" />
-        <el-tag v-if="selected.is_retry" type="warning">重检单</el-tag><el-tag v-else-if="selected.is_archived" type="info">归档导入</el-tag>
-        <StatusTag :status="selected.status" />
-        <el-button v-if="selected.status === 'ACTIVE' && !selected.is_archived && !selected.is_retry && has('inspection_documents:update')" @click="openSplitDialog">拆单 / 分单</el-button>
-        <el-button v-if="selected.status === 'ACTIVE' && has('unverified_bottles:create')" type="warning" plain @click="openMarkDialog">录入上游驳回信息</el-button>
-        <el-button v-if="selected.status === 'ACTIVE' && !selected.is_archived && has('inspection_documents:create')" :loading="syncing" @click="syncLines"><GameIcon name="refresh" />同步所选日期新增</el-button>
-        <el-dropdown v-if="selected.status === 'ACTIVE' && has('inspection_documents:export')" trigger="click" @command="openXlsExportDialog"><el-button type="primary" :loading="exporting">导出 XLS<el-icon class="el-icon--right"><arrow-down /></el-icon></el-button><template #dropdown><el-dropdown-menu><el-dropdown-item command="full">导出全量检验单数据</el-dropdown-item><el-dropdown-item command="verified">导出剔除未经验证数据</el-dropdown-item><el-dropdown-item command="unverified">仅导出标黄未通过数据</el-dropdown-item></el-dropdown-menu></template></el-dropdown>
-        <el-button v-if="selected.status === 'ACTIVE' && has('inspection_documents:export')" :loading="exportingReceiptWord" @click="exportReceiptWord">导出来瓶登记 Word</el-button>
-        <el-button v-if="selected.status === 'ACTIVE' && has('inspection_documents:update')" :icon="UploadFilled" :loading="reimporting" @click="openReimportDialog">回导修改后的检验单</el-button>
-        <el-button v-if="selected.status === 'ACTIVE' && has('inspection_documents:export')" :loading="exportingWord" @click="openWordDialog">导出 Word</el-button>
-        <el-button @click="openWordCodes(selected)">查看 Word 编码</el-button>
-        <el-button v-if="selected.status === 'ACTIVE' && has('inspection_documents:export')" :loading="exportingSingleReports" @click="openSingleReportDialog()">导出未被驳回的单瓶检测报告</el-button>
-        <el-button v-if="selected.status === 'ACTIVE' && has('inspection_documents:void')" type="danger" plain @click="voidDocument">作废</el-button>
-        <el-button v-if="selected.status === 'VOID' && auth.user?.is_superadmin" type="danger" :loading="deleting" @click="deleteVoidDocument">彻底删除</el-button>
+        <div class="detail-heading">
+          <div class="detail-title"><h2>{{ selected.document_no }}</h2><el-tag v-if="selected.is_retry" type="warning">重检单</el-tag><el-tag v-else-if="selected.is_archived" type="info">归档导入</el-tag><StatusTag :status="selected.status" /></div>
+          <span class="muted">检验日期 {{ selected.inspection_date }} · 来源日期 {{ sourceDatesText(selected) }} · {{ selected.total_quantity }} 只 · 创建于 {{ timeText(selected.created_at) }}</span>
+        </div>
+        <div class="detail-actions">
+          <div class="detail-action-group" role="group" aria-label="导出与编码">
+            <span class="detail-action-label">导出 / 编码</span>
+            <div class="detail-action-buttons">
+              <el-dropdown v-if="selected.status === 'ACTIVE' && has('inspection_documents:export')" trigger="click" @command="openXlsExportDialog"><el-button type="primary" :loading="exporting">导出 XLS<el-icon class="el-icon--right"><arrow-down /></el-icon></el-button><template #dropdown><el-dropdown-menu><el-dropdown-item command="full">导出全量检验单数据</el-dropdown-item><el-dropdown-item command="verified">导出剔除未验证和不合格数据</el-dropdown-item><el-dropdown-item command="unverified">仅导出标黄未通过数据</el-dropdown-item></el-dropdown-menu></template></el-dropdown>
+              <el-button v-if="selected.status === 'ACTIVE' && has('inspection_documents:export')" :loading="exportingReceiptWord" @click="exportReceiptWord">导出来瓶登记 Word</el-button>
+              <el-button v-if="selected.status === 'ACTIVE' && has('inspection_documents:export')" :loading="exportingWord" @click="openWordDialog">导出 Word</el-button>
+              <el-button v-if="selected.status === 'ACTIVE' && has('inspection_documents:export')" :loading="exportingSingleReports" @click="openSingleReportDialog()">导出合格且未被驳回的单瓶检测报告</el-button>
+              <el-button @click="openWordCodes(selected)">查看 Word 编码</el-button>
+            </div>
+          </div>
+          <div v-if="(selected.status === 'ACTIVE' && (has('inspection_documents:update') || has('unverified_bottles:create') || (!selected.is_archived && has('inspection_documents:create')) || has('inspection_documents:void'))) || (selected.status === 'VOID' && auth.user?.is_superadmin)" class="detail-action-group" role="group" aria-label="单据操作">
+            <span class="detail-action-label">单据操作</span>
+            <div class="detail-action-buttons">
+              <el-button v-if="selected.status === 'ACTIVE' && !selected.is_archived && !selected.is_retry && has('inspection_documents:update')" @click="openSplitDialog">拆单 / 分单</el-button>
+              <el-button v-if="selected.status === 'ACTIVE' && has('unverified_bottles:create')" type="warning" plain @click="openMarkDialog">录入上游驳回信息</el-button>
+              <el-button v-if="selected.status === 'ACTIVE' && !selected.is_archived && has('inspection_documents:create')" :loading="syncing" @click="syncLines"><GameIcon name="refresh" />同步所选日期新增</el-button>
+              <el-button v-if="selected.status === 'ACTIVE' && has('inspection_documents:update')" :icon="UploadFilled" :loading="reimporting" @click="openReimportDialog">回导修改后的检验单</el-button>
+              <el-button v-if="selected.status === 'ACTIVE' && has('inspection_documents:void')" type="danger" plain @click="voidDocument">作废</el-button>
+              <el-button v-if="selected.status === 'VOID' && auth.user?.is_superadmin" type="danger" :loading="deleting" @click="deleteVoidDocument">彻底删除</el-button>
+            </div>
+          </div>
+        </div>
       </div>
       <el-alert v-if="selected.status === 'SPLIT_EMPTY'" title="原单明细已全部拆出。原单号及拆单历史保留，可在下方查看去向和原序号快照。" type="info" :closable="false" />
-      <el-alert v-if="selected.status === 'ACTIVE'" :title="selected.is_retry ? '本单由未验证钢瓶池当前筛选结果生成，按生产日期重排序号；原检验单驳回历史保留。本单仅保存快照，不再次修改库存钢瓶。' : selected.is_archived ? '历史归档明细可编辑，修改生产日期后将重排序号；不写入库存。单瓶报告需要明确的钢瓶规格，容积唯一匹配时自动识别。' : '以下钢瓶按生产日期从近到远排列，表格序号与 Excel 完全一致；更正编号、生产日期和厂家时会同步修改关联的真实钢瓶。'" type="info" :closable="false" />
+      <el-alert v-if="selected.status === 'ACTIVE'" :title="selected.is_retry ? '本单由未验证钢瓶池当前筛选结果生成，按生产日期重排序号；原检验单驳回历史保留。本单保留原检验快照；主动确认质量转库时会处理关联的真实钢瓶。' : selected.is_archived ? '历史归档明细可编辑，修改生产日期后将重排序号；不写入库存。单瓶报告需要明确的钢瓶规格，容积唯一匹配时自动识别。' : '以下钢瓶按生产日期从近到远排列，表格序号与 Excel 完全一致；更正编号、生产日期和厂家时会同步修改关联的真实钢瓶。'" type="info" :closable="false" />
       <el-form class="unified-form" label-position="top">
         <el-form-item label="客户/充装单位"><el-select v-model="form.customer_name" filterable clearable placeholder="选择客户/充装单位"><el-option v-for="item in sources" :key="item.id" :label="item.name" :value="item.name" /></el-select></el-form-item>
         <el-form-item label="检验人员"><el-select v-model="form.inspector_id" filterable clearable placeholder="选择检验人员"><el-option v-for="item in inspectors" :key="item.id" :label="item.name" :value="item.id" /></el-select></el-form-item>
         <el-button v-if="selected.status === 'ACTIVE' && has('inspection_documents:update')" type="primary" :loading="saving" @click="saveUnifiedFields">批量应用到整单</el-button>
       </el-form>
-      <div class="detail-search"><el-input v-model="bottleCodeQuery" clearable placeholder="输入瓶子编码搜索定位"><template #prefix><GameIcon name="search" /></template></el-input><span class="muted">{{ bottleCodeQuery.trim() ? `找到 ${visibleLines.length} / ${selected.lines.length} 只` : `共 ${selected.lines.length} 只` }}</span></div>
+      <div class="detail-search"><el-input v-model="bottleCodeQuery" clearable placeholder="输入瓶子编码搜索定位（支持部分编号）"><template #prefix><GameIcon name="search" /></template></el-input><span class="muted">{{ bottleCodeQuery.trim() ? `找到 ${visibleLines.length} / ${selected.lines.length} 只` : `共 ${selected.lines.length} 只` }}</span></div>
       <el-table :data="pagedVisibleLines" stripe max-height="560" :row-class-name="inspectionRowClassName">
         <el-table-column prop="sequence" label="序号" width="70" align="right" />
         <el-table-column prop="body_code" label="产品编号" min-width="170"><template #default="{ row }"><strong class="numeric">{{ row.body_code }}</strong></template></el-table-column>
+        <el-table-column label="瓶子规格" width="120"><template #default="{ row }">{{ lineSpecName(row) }}</template></el-table-column>
         <el-table-column prop="manufacture_date" label="生产日期" width="115"><template #default="{ row }">{{ row.manufacture_date?.slice(0, 7) || '-' }}</template></el-table-column>
         <el-table-column prop="manufacturer" label="生产厂家" min-width="180"><template #default="{ row }">{{ row.manufacturer || '-' }}</template></el-table-column>
         <el-table-column prop="volume" label="容积" width="90" align="right"><template #default="{ row }">{{ Number(row.volume || 0).toFixed(2) }}</template></el-table-column>
+        <el-table-column label="当前质量库" width="125"><template #default="{ row }"><StatusTag v-if="row.stock_zone" :status="row.stock_zone" /><span v-else class="muted">无库存关联</span></template></el-table-column>
         <el-table-column label="瓶子入库时间" width="180"><template #default="{ row }">{{ timeText(row.inbound_at) }}</template></el-table-column>
         <el-table-column label="检验时间" width="115"><template #default="{ row }">{{ row.inspection_time || '' }}</template></el-table-column>
         <el-table-column label="客户" min-width="160"><template #default>{{ selected.customer_name || '待设置' }}</template></el-table-column>
         <el-table-column label="检验人员" width="110"><template #default="{ row }">{{ row.inspector_name || selected.inspector_name || '待设置' }}</template></el-table-column>
         <el-table-column label="上游验证" min-width="180" fixed="right"><template #default="{ row }"><el-tooltip v-if="row.is_unverified" :content="row.validation_error" placement="top"><el-tag type="danger" size="small">未经系统验证</el-tag></el-tooltip><el-tag v-else type="success" size="small" effect="plain">未发现驳回</el-tag></template></el-table-column>
+        <el-table-column v-if="selected.status === 'ACTIVE' && canChangeQuality" label="质量处理" width="175" fixed="right"><template #default="{ row }">
+          <el-button v-if="row.stock_zone === 'GOOD'" link type="warning" :disabled="qualitySaving !== null" :loading="qualitySaving === row.id" @click="changeLineQuality(row,'BAD')">转不良品</el-button>
+          <el-button v-if="['GOOD','BAD'].includes(row.stock_zone)" link type="danger" :disabled="qualitySaving !== null" :loading="qualitySaving === row.id" @click="changeLineQuality(row,'SCRAP')">转报废</el-button>
+          <span v-if="!['GOOD','BAD'].includes(row.stock_zone)" class="muted">{{ row.stock_zone === 'OUTBOUND' ? '已出库，不可转库' : row.stock_zone === 'SCRAP' ? '已报废' : '无可处理库存' }}</span>
+        </template></el-table-column>
         <el-table-column v-if="selected.status === 'ACTIVE' && has('inspection_documents:update')" label="操作" width="78" fixed="right"><template #default="{ row }"><el-button link type="primary" @click="openEditLine(row)">编辑</el-button></template></el-table-column>
-        <el-table-column v-if="selected.status === 'ACTIVE' && has('inspection_documents:export')" label="单瓶报告" width="115" fixed="right"><template #default="{ row }"><el-tooltip content="被上游驳回的钢瓶不能导出" :disabled="!row.is_unverified" placement="top"><span><el-button link type="primary" :disabled="row.is_unverified || exportingLineId !== null" :loading="exportingLineId === row.id" @click="openSingleReportDialog(row)">导出 Word</el-button></span></el-tooltip></template></el-table-column>
+        <el-table-column v-if="selected.status === 'ACTIVE' && has('inspection_documents:export')" label="单瓶报告" width="115" fixed="right"><template #default="{ row }"><el-tooltip content="被驳回、不良品或报废钢瓶不能导出合格报告" :disabled="isReportEligible(row)" placement="top"><span><el-button link type="primary" :disabled="!isReportEligible(row) || exportingLineId !== null" :loading="exportingLineId === row.id" @click="openSingleReportDialog(row)">导出 Word</el-button></span></el-tooltip></template></el-table-column>
       </el-table>
       <TablePagination :page="detailPage" :page-size="detailPageSize" :total="visibleLines.length" @change="detailPageChanged" />
       <div class="split-history" v-loading="splitHistoryLoading">
@@ -863,7 +918,7 @@ onMounted(async () => {
       <template #footer><el-button :disabled="reimporting" @click="reimportDialog = false">取消</el-button><el-button type="primary" :loading="reimporting" @click="reimportDocument">校验并更新</el-button></template>
     </el-dialog>
 
-    <el-dialog v-model="xlsExportDialog" :title="xlsExportMode === 'full' ? '导出全量检验单数据' : xlsExportMode === 'verified' ? '导出剔除未经验证数据' : '仅导出标黄未通过数据'" width="520px" destroy-on-close>
+    <el-dialog v-model="xlsExportDialog" :title="xlsExportMode === 'full' ? '导出全量检验单数据' : xlsExportMode === 'verified' ? '导出剔除未验证和不合格数据' : '仅导出标黄未通过数据'" width="520px" destroy-on-close>
       <el-alert :title="`优先使用上次导出此类 Excel 的检测日期；改选后会覆盖对应明细的检验时间。下次检验日期按所选日期加四年减一天计算；${xlsExportMode === 'unverified' ? '仅更新标黄明细，并保留原检验单序号。' : '更新本单所有明细。'}瓶子入库时间与原检验单日期不变。`" type="info" :closable="false" />
       <div class="import-fields"><label>检验日期<el-date-picker v-model="xlsExportDate" type="date" value-format="YYYY-MM-DD" :clearable="false" placeholder="选择检验日期" /></label></div>
       <template #footer><el-button :disabled="exporting" @click="xlsExportDialog = false">取消</el-button><el-button type="primary" :loading="exporting" @click="exportXls">导出 XLS</el-button></template>
@@ -907,7 +962,7 @@ onMounted(async () => {
       </div>
     </el-dialog>
 
-    <el-dialog v-model="singleReportDialog" :title="singleReportTarget ? '导出单瓶检测报告' : '导出未被驳回的单瓶检测报告'" width="520px" destroy-on-close>
+    <el-dialog v-model="singleReportDialog" :title="singleReportTarget ? '导出单瓶检测报告' : '导出合格且未被驳回的单瓶检测报告'" width="520px" destroy-on-close>
       <el-alert title="优先使用上次导出对应报告的检测日期；改选后会覆盖对应钢瓶的检验时间。报告正文和下次检验日期按所选日期计算，下次检验日期为所选日期加四年减一天。" type="info" :closable="false" />
       <div class="import-fields"><label>检测日期<el-date-picker v-model="singleReportDate" type="date" value-format="YYYY-MM-DD" :clearable="false" placeholder="选择检测日期" /></label></div>
       <template #footer><el-button :disabled="exportingSingleReports || exportingLineId !== null" @click="singleReportDialog = false">取消</el-button><el-button type="primary" :loading="exportingSingleReports || exportingLineId !== null" @click="confirmSingleReportExport">导出 Word</el-button></template>
@@ -926,7 +981,18 @@ onMounted(async () => {
 
 .generation-toolbar{display:flex;gap:10px;flex-wrap:wrap;align-items:center}.generation-calendar{min-height:140px;max-height:360px;overflow-y:auto;margin:18px 0}.generation-days{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px}.generation-days :deep(.el-checkbox){margin:0;height:64px;padding:10px;min-width:0}.generation-days :deep(.el-checkbox__label){display:grid;gap:5px;min-width:0}.generation-days small{font-size:11px;white-space:normal}.generation-document-date{display:flex;align-items:center;justify-content:space-between;gap:18px;padding:14px 16px;border:1px solid var(--el-border-color);border-radius:10px;background:var(--el-fill-color-light)}.generation-document-date p{margin:6px 0 0}.generation-document-date :deep(.el-date-editor){flex:0 0 190px}@media(max-width:600px){.generation-days{grid-template-columns:repeat(3,minmax(0,1fr))}.generation-document-date{align-items:stretch;flex-direction:column}.generation-document-date :deep(.el-date-editor){width:100%;flex-basis:auto}}@media(max-width:430px){.generation-days{grid-template-columns:repeat(2,minmax(0,1fr))}}
 
-.filters{display:flex;gap:10px;align-items:center}.document-detail{margin-top:16px}.detail-loading-placeholder{min-height:220px;display:flex;align-items:center;justify-content:center;color:var(--ja-muted)}.detail-header{display:flex;gap:10px;align-items:center;flex-wrap:wrap}.detail-header h2{margin:0 0 3px}.unified-form{display:grid;grid-template-columns:320px 240px auto;gap:12px;align-items:end;justify-content:start;padding:18px}.unified-form :deep(.el-form-item){display:block;margin:0}.unified-form :deep(.el-form-item__label){height:24px;padding:0 0 6px;line-height:18px}.unified-form :deep(.el-form-item__content){display:block;line-height:normal}.unified-form :deep(.el-select){width:100%}.unified-form :deep(.el-select__wrapper){height:34px;min-height:34px}.unified-form>.el-button{height:34px;min-height:34px}.detail-search{display:flex;align-items:center;gap:14px;padding:0 18px 14px}.detail-search .el-input{width:300px;max-width:100%}.line-edit-form{display:grid;grid-template-columns:1fr 1fr;gap:0 14px;margin-top:16px}.line-edit-form :deep(.el-input),.line-edit-form :deep(.el-input-number),.line-edit-form :deep(.el-select),.line-edit-form :deep(.el-date-editor){width:100%}.date-field-with-shortcuts{width:100%}.date-shortcut-row{display:flex;flex-wrap:wrap;gap:7px;margin-bottom:8px}.date-shortcut-row button{padding:6px 10px;color:var(--ja-red);background:var(--ja-red-soft);border:1px solid #f4b8bd;border-radius:8px}.import-fields{display:grid;gap:18px;margin:22px 0 8px}.import-fields>label,.import-file-field{display:grid;gap:8px;color:var(--el-text-color-regular)}.upload-dropzone{position:relative;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:7px;min-height:146px;border:1px dashed var(--el-border-color-darker);border-radius:10px;background:var(--el-fill-color-lighter);color:var(--el-text-color-primary);text-align:center;cursor:pointer;transition:border-color .2s,background .2s}.upload-dropzone:hover,.upload-dropzone:focus-within{border-color:var(--el-color-primary);background:var(--el-color-primary-light-9)}.upload-dropzone .upload-icon{font-size:30px;color:var(--el-color-primary)}.upload-dropzone strong{max-width:90%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:14px}.upload-dropzone small{color:var(--el-text-color-secondary)}.file-picker-input{position:absolute;inset:0;width:100%;height:100%;opacity:0;cursor:pointer}.file-picker-input:disabled{cursor:not-allowed}.rejection-input{margin-top:14px}.rejection-input :deep(.el-textarea__inner){font-family:ui-monospace,SFMono-Regular,Menlo,monospace;line-height:1.65}:deep(.el-table .unverified-row>td.el-table__cell){background:#fff0d6!important}:deep(.el-table .unverified-row:hover>td.el-table__cell){background:#ffe2b3!important}@media(max-width:760px){.filters{flex-wrap:wrap}.unified-form,.line-edit-form{grid-template-columns:1fr}.detail-header .grow{display:none}}
+.filters{display:flex;gap:10px;align-items:center}.document-detail{margin-top:16px}.detail-loading-placeholder{min-height:220px;display:flex;align-items:center;justify-content:center;color:var(--ja-muted)}.unified-form{display:grid;grid-template-columns:320px 240px auto;gap:12px;align-items:end;justify-content:start;padding:18px}.unified-form :deep(.el-form-item){display:block;margin:0}.unified-form :deep(.el-form-item__label){height:24px;padding:0 0 6px;line-height:18px}.unified-form :deep(.el-form-item__content){display:block;line-height:normal}.unified-form :deep(.el-select){width:100%}.unified-form :deep(.el-select__wrapper){height:34px;min-height:34px}.unified-form>.el-button{height:34px;min-height:34px}.detail-search{display:flex;align-items:center;gap:14px;padding:0 18px 14px}.detail-search .el-input{width:300px;max-width:100%}.line-edit-form{display:grid;grid-template-columns:1fr 1fr;gap:0 14px;margin-top:16px}.line-edit-form :deep(.el-input),.line-edit-form :deep(.el-input-number),.line-edit-form :deep(.el-select),.line-edit-form :deep(.el-date-editor){width:100%}.date-field-with-shortcuts{width:100%}.date-shortcut-row{display:flex;flex-wrap:wrap;gap:7px;margin-bottom:8px}.date-shortcut-row button{padding:6px 10px;color:var(--ja-red);background:var(--ja-red-soft);border:1px solid #f4b8bd;border-radius:8px}.import-fields{display:grid;gap:18px;margin:22px 0 8px}.import-fields>label,.import-file-field{display:grid;gap:8px;color:var(--el-text-color-regular)}.upload-dropzone{position:relative;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:7px;min-height:146px;border:1px dashed var(--el-border-color-darker);border-radius:10px;background:var(--el-fill-color-lighter);color:var(--el-text-color-primary);text-align:center;cursor:pointer;transition:border-color .2s,background .2s}.upload-dropzone:hover,.upload-dropzone:focus-within{border-color:var(--el-color-primary);background:var(--el-color-primary-light-9)}.upload-dropzone .upload-icon{font-size:30px;color:var(--el-color-primary)}.upload-dropzone strong{max-width:90%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:14px}.upload-dropzone small{color:var(--el-text-color-secondary)}.file-picker-input{position:absolute;inset:0;width:100%;height:100%;opacity:0;cursor:pointer}.file-picker-input:disabled{cursor:not-allowed}.rejection-input{margin-top:14px}.rejection-input :deep(.el-textarea__inner){font-family:ui-monospace,SFMono-Regular,Menlo,monospace;line-height:1.65}:deep(.el-table .unverified-row>td.el-table__cell){background:#fff0d6!important}:deep(.el-table .unverified-row:hover>td.el-table__cell){background:#ffe2b3!important}@media(max-width:760px){.filters{flex-wrap:wrap}.unified-form,.line-edit-form{grid-template-columns:1fr}}
 .word-code-editor{margin-top:18px;padding-top:18px;border-top:1px solid var(--el-border-color-light)}.word-code-fields{display:flex;gap:16px;flex-wrap:wrap;margin-top:16px}.word-code-fields label{display:grid;gap:8px}.word-code-fields :deep(.el-input-number){width:170px}
 .word-template-library{margin-top:20px}.word-template-library>p{margin:6px 0 14px}.word-template-options{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;width:100%}.word-template-option{display:flex!important;align-items:flex-start!important;height:auto!important;min-height:112px;margin:0!important;padding:14px!important;white-space:normal!important}.word-template-option :deep(.el-radio__label){display:grid;gap:5px;min-width:0;white-space:normal}.word-template-option small{color:var(--el-text-color-secondary);line-height:1.4}.template-name{font-weight:700}.template-miniature{display:grid;grid-template-columns:1fr 1fr;gap:4px;margin-top:7px;color:#545454;font-family:serif;font-size:11px}.template-miniature span{display:grid;align-items:center;min-height:54px;padding:6px;border:1px solid #d9d9d9;background:#fff;text-align:center}.template-miniature i{display:grid;align-items:end;min-height:54px;padding:6px;border:1px solid #d9d9d9;background:#fff;font-style:normal}@media(max-width:600px){.word-template-options{grid-template-columns:1fr}}
+.detail-header{display:grid;grid-template-columns:minmax(240px,1fr) minmax(0,2fr);gap:20px;align-items:start}
+.detail-heading{min-width:0;overflow-wrap:anywhere;line-height:1.7}
+.detail-title{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-bottom:6px}
+.detail-title h2{margin:0}
+.detail-actions{display:flex;flex-direction:column;gap:12px;min-width:0}
+.detail-action-group{display:flex;align-items:flex-start;gap:12px}
+.detail-action-label{flex:0 0 76px;line-height:32px;font-size:12px;color:var(--ja-muted);text-align:right;white-space:nowrap}
+.detail-action-buttons{display:flex;flex:1;flex-wrap:wrap;justify-content:flex-end;align-items:center;gap:8px;min-width:0}
+.detail-action-buttons :deep(.el-button){margin:0;height:32px}
+@media(max-width:1100px){.detail-header{grid-template-columns:1fr;gap:16px}.detail-action-buttons{justify-content:flex-start}.detail-action-label{text-align:left}}
+@media(max-width:760px){.detail-action-group{flex-direction:column;gap:6px}.detail-action-label{flex-basis:auto;line-height:20px}.detail-action-buttons{width:100%}}
 </style>

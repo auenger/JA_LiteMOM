@@ -16,19 +16,23 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Reques
 from fastapi.responses import StreamingResponse
 from openpyxl.utils.exceptions import InvalidFileException
 from xlrd import XLRDError
-from sqlalchemy import and_, case, func, or_, select, text, update
+from sqlalchemy import Integer, String, and_, case, func, or_, select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, lazyload, selectinload
 
 from .database import get_db
+from .scrap_reports import router as scrap_reports_router
 from .bottle_report_word import TEMPLATE_PATH as BOTTLE_REPORT_TEMPLATE_PATH, render_bottle_report_word
 from .inspection_word import TEMPLATE_LIBRARY, render_inspection_word
 from .inspection_receipt_word import render_inspection_receipt_word
+from .inventory_reconciliation import build_current_stock_snapshot
+from .factory_twin import router as factory_twin_router, stock_at
 from .inspection_excel import parse_full_inspection_excel
 from .inspection_xls import default_next_inspection_date, inspection_age_table_rows, render_inspection_xls, split_inspection_lines_by_age
 from .unverified_xls import render_unverified_bottles_xls
 from .models import (
     Bottle,
+    ScrapReportLine,
     BottleInbound,
     BottleInboundLine,
     BottleInventoryAdjustment,
@@ -66,6 +70,7 @@ from .models import (
 )
 from .permissions import ALL_PERMISSION_KEYS, PERMISSIONS, MATERIAL_DOCUMENT_PERMISSIONS
 from .schemas import (
+    GoodStocktakingOut,
     BottleCodingCreate,
     BottleCodingUpdate,
     BottleInboundCreate,
@@ -92,6 +97,7 @@ from .schemas import (
     InspectionDocumentOut,
     InspectionDocumentSummaryOut,
     InspectionDocumentLineUpdate,
+    InspectionDocumentLineQualityUpdate,
     InspectionDocumentUpdate,
     InspectionWordCodeUpdate,
     InspectionWordTemplateChoiceUpdate,
@@ -99,6 +105,7 @@ from .schemas import (
     UnverifiedBottleImportResult,
     UnverifiedBottleBatchCreate,
     UnverifiedBottleOut,
+    UnverifiedBottleReviewPageOut,
     LoginRequest,
     MaterialCreate,
     MaterialDocumentCreate,
@@ -130,6 +137,8 @@ from .security import create_token, current_user, hash_password, require, requir
 
 
 router = APIRouter(prefix="/api")
+router.include_router(scrap_reports_router)
+router.include_router(factory_twin_router)
 
 
 def china_today() -> date:
@@ -1149,6 +1158,16 @@ def pending_inventory_state_changes(db: Session, date_to: date, source_id: int |
     return changes
 
 
+def inventory_balance_formula(opening: int, inbound: int, outbound: int, closing: int) -> dict:
+    return {"opening": opening, "inbound": inbound, "outbound": outbound,
+        "adjustment": closing - opening - inbound + outbound, "closing": closing}
+
+
+def sum_inventory_balance_formulas(formulas) -> dict:
+    return {field: sum(item[field] for item in formulas)
+        for field in ("opening", "inbound", "outbound", "adjustment", "closing")}
+
+
 def build_monthly_inventory_report(
     db: Session,
     month_from: date,
@@ -1202,11 +1221,7 @@ def build_monthly_inventory_report(
 
     raw_inbound: dict[tuple[int, int, date, str], int] = {}
     raw_outbound: dict[tuple[int, int, date, str], int] = {}
-    state_changes = {}
-    for (source, spec, day), delta in pending_inventory_state_changes(db, date_to, source_id).items():
-        key = (source, spec, day.replace(day=1))
-        state_changes[key] = state_changes.get(key, 0) + delta
-    event_months = set(months) | {key[2] for key in state_changes}
+    event_months = set(months)
     for row_source_id, row_spec_id, business_date, pending, temporary, scrap in db.execute(inbound_stmt).all():
         row_month = business_date.replace(day=1)
         base_key = (int(row_source_id), int(row_spec_id), row_month)
@@ -1248,7 +1263,7 @@ def build_monthly_inventory_report(
     table_categories = {
         "INBOUND": (("PENDING", "待检"), ("TEMPORARY", "暂存"), ("SCRAP", "报废")),
         "OUTBOUND": (("PENDING", "待检验"), ("TEMPORARY", "暂存"), ("SCRAP", "报废"), ("BAD", "不良品")),
-        "BALANCE": (("PENDING", "待检"), ("TEMPORARY", "暂存"), ("SCRAP", "报废"), ("BAD", "不良品")),
+        "BALANCE": (("PENDING", "待检入库余额"), ("TEMPORARY", "暂存单据余额"), ("SCRAP", "报废单据余额"), ("BAD", "不良品出库扣减")),
     }
     all_metrics = [f"{table}_{category}" for table, categories in table_categories.items() for category, _ in categories]
     result: dict[str, dict[int, dict[str, int]]] = {
@@ -1258,6 +1273,8 @@ def build_monthly_inventory_report(
     modified: dict[str, dict[int, set[str]]] = {
         metric: {spec_id: set() for spec_id in spec_ids} for metric in all_metrics
     }
+    balance_formulas = {f"BALANCE_{category}": {spec_id: {month.strftime("%Y-%m"): inventory_balance_formula(0, 0, 0, 0) for month in months} for spec_id in spec_ids}
+        for category, _ in table_categories["BALANCE"]}
 
     for row_source_id in selected_source_ids:
         for row_spec_id in spec_ids:
@@ -1276,15 +1293,13 @@ def build_monthly_inventory_report(
                     if (override_value := overrides.get((*flow_key, outbound_metric))) is not None:
                         outbound_value = override_value
                     balance_override = overrides.get((*flow_key, balance_metric))
-                    # 不良品没有独立入库来源；保留出库造成的负数，显示真实的累计扣减。
-                    calculated_balance = balances[category] + inbound_value - outbound_value
-                    if category == "PENDING":
-                        calculated_balance += state_changes.get(flow_key, 0)
-                    balances[category] = (
-                        balance_override if balance_override is not None else
-                        calculated_balance if category == "BAD" else max(calculated_balance, 0)
-                    )
+                    opening = balances[category]
+                    calculated_balance = opening + inbound_value - outbound_value
+                    balances[category] = balance_override if balance_override is not None else calculated_balance
                     if month_from <= row_month <= month_to:
+                        formula = inventory_balance_formula(opening, inbound_value, outbound_value, balances[category])
+                        previous = balance_formulas[balance_metric][row_spec_id].get(month_key)
+                        balance_formulas[balance_metric][row_spec_id][month_key] = sum_inventory_balance_formulas([previous, formula]) if previous else formula
                         if inbound_metric in result:
                             result[inbound_metric][row_spec_id][month_key] += inbound_value
                         result[outbound_metric][row_spec_id][month_key] += outbound_value
@@ -1313,6 +1328,13 @@ def build_monthly_inventory_report(
                     "modified_months": sorted(modified[metric][spec.id]),
                     "summary": values[last_month_key] if table == "BALANCE" else sum(values.values()),
                 })
+                if table == "BALANCE":
+                    formulas = balance_formulas[metric][spec.id]
+                    rows[-1]["formulas"] = formulas
+                    rows[-1]["summary_formula"] = inventory_balance_formula(
+                        formulas[months[0].strftime("%Y-%m")]["opening"],
+                        sum(item["inbound"] for item in formulas.values()),
+                        sum(item["outbound"] for item in formulas.values()), values[last_month_key])
         totals = {
             month.strftime("%Y-%m"): sum(
                 result[f"{table}_{category}"][spec.id][month.strftime("%Y-%m")]
@@ -1320,11 +1342,15 @@ def build_monthly_inventory_report(
             )
             for month in months
         }
-        return {
+        payload = {
             "rows": rows,
             "totals": totals,
             "summary": totals[last_month_key] if table == "BALANCE" else sum(totals.values()),
         }
+        if table == "BALANCE":
+            payload["formulas"] = {key: sum_inventory_balance_formulas([row["formulas"][key] for row in rows]) for key in totals}
+            payload["summary_formula"] = sum_inventory_balance_formulas([row["summary_formula"] for row in rows])
+        return payload
 
     selected_source = next((item for item in sources if item.id == source_id), None)
     return {
@@ -1355,14 +1381,12 @@ def monthly_inventory(
     end = parse_inventory_month(month_to, "结束月份")
     if start > end:
         raise HTTPException(status_code=400, detail="开始月份不能晚于结束月份")
-    return build_monthly_inventory_report(db, start, end, source_id)
+    return attach_current_stock_snapshot(db, build_monthly_inventory_report(db, start, end, source_id), source_id)
 
 
 def build_daily_inventory_report(db: Session, date_from: date, date_to: date, source_id: int | None = None) -> dict:
     if date_from > date_to:
         raise HTTPException(status_code=400, detail="开始日期不能晚于结束日期")
-    if (date_to - date_from).days > 30:
-        raise HTTPException(status_code=400, detail="日度区间最多选择 31 天")
     days = [date_from + timedelta(days=offset) for offset in range((date_to - date_from).days + 1)]
     sources = list(db.scalars(select(BottleSource).order_by(BottleSource.is_default.desc(), BottleSource.sort_order, BottleSource.id)).all())
     if source_id is not None and not any(item.id == source_id for item in sources):
@@ -1407,13 +1431,14 @@ def build_daily_inventory_report(db: Session, date_from: date, date_to: date, so
     categories = {
         "INBOUND": (("PENDING", "待检"), ("TEMPORARY", "暂存"), ("SCRAP", "报废")),
         "OUTBOUND": (("PENDING", "待检验"), ("TEMPORARY", "暂存"), ("SCRAP", "报废"), ("BAD", "不良品")),
-        "BALANCE": (("PENDING", "待检"), ("TEMPORARY", "暂存"), ("SCRAP", "报废"), ("BAD", "不良品")),
+        "BALANCE": (("PENDING", "待检入库余额"), ("TEMPORARY", "暂存单据余额"), ("SCRAP", "报废单据余额"), ("BAD", "不良品出库扣减")),
     }
     metrics = [f"{table}_{category}" for table, group in categories.items() for category, _ in group]
     values = {metric: {spec.id: {day.isoformat(): 0 for day in days} for spec in specs} for metric in metrics}
     modified = {metric: {spec.id: set() for spec in specs} for metric in metrics}
-    state_changes = pending_inventory_state_changes(db, date_to, source_id)
-    event_days = set(days) | {key[2] for key in flows} | {key[2] for key in daily} | {key[2] for key in state_changes}
+    balance_formulas = {f"BALANCE_{category}": {spec.id: {day.isoformat(): inventory_balance_formula(0, 0, 0, 0) for day in days} for spec in specs}
+        for category, _ in categories["BALANCE"]}
+    event_days = set(days) | {key[2] for key in flows} | {key[2] for key in daily}
     for month_key in {key[2] for key in monthly}:
         month_end = next_inventory_month(month_key) - timedelta(days=1)
         if month_end <= date_to:
@@ -1429,6 +1454,7 @@ def build_daily_inventory_report(db: Session, date_from: date, date_to: date, so
                     month_flow = {(table, category): 0 for table in ("INBOUND", "OUTBOUND") for category in balance}
                     active_month = month
                 daily_values = {}
+                opening_values = balance.copy()
                 for category in balance:
                     for table in ("INBOUND", "OUTBOUND"):
                         metric = f"{table}_{category}"
@@ -1437,9 +1463,7 @@ def build_daily_inventory_report(db: Session, date_from: date, date_to: date, so
                         daily_values[metric] = current
                         month_flow[(table, category)] += current
                     calculated_balance = balance[category] + daily_values[f"INBOUND_{category}"] - daily_values[f"OUTBOUND_{category}"]
-                    if category == "PENDING":
-                        calculated_balance += state_changes.get((source, spec.id, day), 0)
-                    balance[category] = calculated_balance if category == "BAD" else max(calculated_balance, 0)
+                    balance[category] = calculated_balance
                 if day == next_inventory_month(month) - timedelta(days=1):
                     for category in balance:
                         for table in ("INBOUND", "OUTBOUND"):
@@ -1448,7 +1472,7 @@ def build_daily_inventory_report(db: Session, date_from: date, date_to: date, so
                             if override is not None:
                                 delta = override - month_flow[(table, category)]
                                 calculated_balance = balance[category] + (delta if table == "INBOUND" else -delta)
-                                balance[category] = calculated_balance if category == "BAD" else max(calculated_balance, 0)
+                                balance[category] = calculated_balance
                         month_balance = monthly.get((source, spec.id, month, f"BALANCE_{category}"))
                         if month_balance is not None:
                             balance[category] = month_balance
@@ -1458,6 +1482,12 @@ def build_daily_inventory_report(db: Session, date_from: date, date_to: date, so
                     daily_values[metric] = balance[category]
                 if date_from <= day <= date_to:
                     day_key = day.isoformat()
+                    for category in balance:
+                        metric = f"BALANCE_{category}"
+                        formula = inventory_balance_formula(opening_values[category], daily_values[f"INBOUND_{category}"],
+                            daily_values[f"OUTBOUND_{category}"], balance[category])
+                        previous = balance_formulas[metric][spec.id].get(day_key)
+                        balance_formulas[metric][spec.id][day_key] = sum_inventory_balance_formulas([previous, formula]) if previous else formula
                     for metric in metrics:
                         values[metric][spec.id][day_key] += daily_values.get(metric, 0)
                         if (source, spec.id, day, metric) in daily:
@@ -1473,10 +1503,19 @@ def build_daily_inventory_report(db: Session, date_from: date, date_to: date, so
                     "category_first": index == 0, "category_rowspan": len(specs), "spec_id": spec.id,
                     "spec_name": spec.name, "values": row_values, "modified_months": sorted(modified[metric][spec.id]),
                     "summary": row_values[date_to.isoformat()] if table == "BALANCE" else sum(row_values.values())})
+                if table == "BALANCE":
+                    formulas = balance_formulas[metric][spec.id]
+                    rows[-1]["formulas"] = formulas
+                    rows[-1]["summary_formula"] = inventory_balance_formula(formulas[date_from.isoformat()]["opening"],
+                        sum(item["inbound"] for item in formulas.values()), sum(item["outbound"] for item in formulas.values()), row_values[date_to.isoformat()])
         totals = {day.isoformat(): sum(values[f"{table}_{category}"][spec.id][day.isoformat()]
             for category, _ in categories[table] for spec in specs) for day in days}
-        return {"rows": rows, "totals": totals,
+        payload = {"rows": rows, "totals": totals,
             "summary": totals[date_to.isoformat()] if table == "BALANCE" else sum(totals.values())}
+        if table == "BALANCE":
+            payload["formulas"] = {key: sum_inventory_balance_formulas([row["formulas"][key] for row in rows]) for key in totals}
+            payload["summary_formula"] = sum_inventory_balance_formulas([row["summary_formula"] for row in rows])
+        return payload
 
     selected_source = next((item for item in sources if item.id == source_id), None)
     return {"date_from": date_from.isoformat(), "date_to": date_to.isoformat(),
@@ -1487,10 +1526,17 @@ def build_daily_inventory_report(db: Session, date_from: date, date_to: date, so
         "tables": {table.lower(): table_payload(table) for table in categories}}
 
 
+def attach_current_stock_snapshot(db: Session, report: dict, source_id: int | None) -> dict:
+    today = china_today()
+    current = report if report.get("date_to") == today.isoformat() else build_daily_inventory_report(db, today, today, source_id)
+    report["current_stock"] = build_current_stock_snapshot(db, source_id, today, current["tables"]["balance"])
+    return report
+
+
 @router.get("/daily-inventory")
 def daily_inventory(date_from: date, date_to: date, source_id: int | None = None,
     _: User = Depends(require("daily_inventory:view")), db: Session = Depends(get_db)):
-    return build_daily_inventory_report(db, date_from, date_to, source_id)
+    return attach_current_stock_snapshot(db, build_daily_inventory_report(db, date_from, date_to, source_id), source_id)
 
 
 @router.put("/daily-inventory/value")
@@ -1650,6 +1696,39 @@ def monthly_inventory_logs(
     }
 
 
+@router.get("/bottle-movement-summary")
+def bottle_movement_summary(
+    date_from: date, date_to: date, source_id: int | None = None, spec_id: int | None = None,
+    _: User = Depends(require("bottle_inbound:view")),
+    __: User = Depends(require("bottle_outbound:view")),
+    db: Session = Depends(get_db),
+):
+    if date_from > date_to:
+        raise HTTPException(400, "开始日期不能晚于结束日期")
+    def totals(document, line, parent_id, *quantities):
+        stmt = select(line.spec_id, *(func.sum(quantity) for quantity in quantities)).join(document, parent_id == document.id).where(
+            document.status == "POSTED", document.business_date >= date_from,
+            document.business_date <= date_to,
+        ).group_by(line.spec_id)
+        if source_id is not None:
+            stmt = stmt.where(document.source_id == source_id)
+        if spec_id is not None:
+            stmt = stmt.where(line.spec_id == spec_id)
+        return {row[0]: tuple(int(value or 0) for value in row[1:]) for row in db.execute(stmt)}
+    inbound = totals(BottleInbound, BottleInboundLine, BottleInboundLine.inbound_id,
+                     BottleInboundLine.pending_quantity, BottleInboundLine.temporary_quantity, BottleInboundLine.scrap_quantity)
+    outbound = totals(BottleOutbound, BottleOutboundLine, BottleOutboundLine.outbound_id, BottleOutboundLine.quantity)
+    specs = db.scalars(select(BottleSpec).order_by(BottleSpec.sort_order, BottleSpec.id)).all()
+    return {"items": [{"spec_id": spec.id, "spec_name": spec.name,
+                       "inbound_pending_quantity": inbound.get(spec.id, (0, 0, 0))[0],
+                       "inbound_temporary_quantity": inbound.get(spec.id, (0, 0, 0))[1],
+                       "inbound_scrap_quantity": inbound.get(spec.id, (0, 0, 0))[2],
+                       "inbound_quantity": sum(inbound.get(spec.id, (0, 0, 0))),
+                       "outbound_quantity": outbound.get(spec.id, (0,))[0]}
+                      for spec in specs if (spec_id is None or spec.id == spec_id)
+                      and (spec.is_active or spec.id in inbound or spec.id in outbound)]}
+
+
 @router.get("/bottle-inbounds", response_model=PageOut[BottleInboundOut])
 def list_bottle_inbounds(
     page: int = Query(1, ge=1),
@@ -1657,6 +1736,7 @@ def list_bottle_inbounds(
     date_from: date | None = None,
     date_to: date | None = None,
     source_id: int | None = None,
+    spec_id: int | None = None,
     document_no: str | None = None,
     handler: str | None = None,
     _: User = Depends(require("bottle_inbound:view")),
@@ -1671,6 +1751,8 @@ def list_bottle_inbounds(
         stmt = stmt.where(BottleInbound.business_date <= date_to)
     if source_id is not None:
         stmt = stmt.where(BottleInbound.source_id == source_id)
+    if spec_id is not None:
+        stmt = stmt.where(BottleInbound.lines.any(BottleInboundLine.spec_id == spec_id))
     if document_no and document_no.strip():
         stmt = stmt.where(BottleInbound.document_no.contains(document_no.strip()))
     if handler and handler.strip():
@@ -1740,6 +1822,8 @@ def update_bottle_inbound(object_id: int, payload: BottleInboundCreate, _: User 
     obj = db.get(BottleInbound, object_id)
     if not obj:
         raise not_found("钢瓶入库记录")
+    if payload.source_id != obj.source_id and db.scalar(select(Bottle.id).where(Bottle.inbound_id == obj.id).limit(1)):
+        raise HTTPException(400, "入库批次已有抄码记录，不能修改供瓶单位")
     apply_master_values(obj, payload, exclude={"lines"})
     replace_bottle_inbound_lines(db, obj, payload)
     db.commit()
@@ -1766,7 +1850,7 @@ def quick_bottle_inbound(payload: BottleInboundCreate, user: User = Depends(requ
     return obj
 
 
-def replace_bottle_outbound_lines(db: Session, obj: BottleOutbound, payload: BottleOutboundCreate):
+def replace_bottle_outbound_lines(db: Session, obj: BottleOutbound, payload: BottleOutboundCreate, *, quick: bool = False):
     obj.lines.clear()
     if obj.id is not None:
         db.flush()
@@ -1774,7 +1858,9 @@ def replace_bottle_outbound_lines(db: Session, obj: BottleOutbound, payload: Bot
         spec = db.get(BottleSpec, item.spec_id)
         if not spec or not spec.is_active:
             raise HTTPException(status_code=400, detail="钢瓶规格不存在或已停用")
-        obj.lines.append(BottleOutboundLine(**item.model_dump(exclude={"bad_bottle_ids", "scrap_bottle_ids"})))
+        if item.inspected_scrap_quantity and not quick:
+            raise HTTPException(status_code=400, detail="检后报废请通过快速出库选择具体瓶子")
+        obj.lines.append(BottleOutboundLine(**item.model_dump(exclude={"bad_bottle_ids", "scrap_bottle_ids", "temporary_scrap_quantity"})))
 
 
 def reconcile_edited_posted_outbound(db: Session, obj: BottleOutbound):
@@ -1806,73 +1892,38 @@ def reconcile_edited_posted_outbound(db: Session, obj: BottleOutbound):
 
 def bottle_outbound_availability(db: Session, source_id: int | None = None) -> dict[str, dict[str, int]]:
     stock: dict[str, dict[str, int]] = {}
-    def empty_stock():
-        return {"good": 0, "bad": 0, "temporary": 0, "scrap": 0}
-
-    bottle_stmt = select(Bottle.spec_id, Bottle.zone, func.count(Bottle.id)).where(
-        Bottle.zone.in_(["GOOD", "BAD"]), Bottle.outbound_id.is_(None)
-    )
+    labels = {"GOOD": "good", "BAD": "bad", "TEMPORARY": "temporary",
+              "INBOUND_SCRAP": "temporary_scrap", "INSPECTION_SCRAP": "inspected_scrap"}
+    for (owner, spec, zone), quantity in stock_at(db, china_today()).items():
+        if owner is None or spec is None or zone not in labels or (source_id is not None and owner != source_id):
+            continue
+        item = stock.setdefault(str(spec), {key: 0 for key in
+            ("good", "bad", "temporary", "scrap", "temporary_scrap", "inspected_scrap", "legacy_scrap_adjustment")})
+        label = labels[zone]
+        item[f"balance_{label}"] = item.get(f"balance_{label}", 0) + quantity
+        # Availability cannot be negative; signed balances remain visible for audit.
+        item[label] += max(quantity, 0)
+    legacy = select(BottleInventoryAdjustment).where(BottleInventoryAdjustment.zone == "SCRAP",
+        BottleInventoryAdjustment.scrap_stock_kind == "LEGACY", BottleInventoryAdjustment.business_date <= china_today())
     if source_id is not None:
-        bottle_stmt = bottle_stmt.where(func.coalesce(Bottle.coding_customer_id, Bottle.source_id) == source_id)
-    for spec_id, zone, quantity in db.execute(
-        bottle_stmt
-        .group_by(Bottle.spec_id, Bottle.zone)
-    ).all():
-        stock.setdefault(str(spec_id), empty_stock())[zone.lower()] = int(quantity)
-    inbound_stmt = (select(
-            BottleInboundLine.spec_id,
-            func.coalesce(func.sum(BottleInboundLine.temporary_quantity), 0),
-            func.coalesce(func.sum(BottleInboundLine.scrap_quantity), 0),
-        )
-        .join(BottleInbound, BottleInbound.id == BottleInboundLine.inbound_id)
-        .where(BottleInbound.status == "POSTED"))
-    if source_id is not None:
-        inbound_stmt = inbound_stmt.where(BottleInbound.source_id == source_id)
-    for spec_id, temporary, scrap in db.execute(inbound_stmt.group_by(BottleInboundLine.spec_id)).all():
-        item = stock.setdefault(str(spec_id), empty_stock())
-        item["temporary"] = int(temporary)
-        item["scrap"] = int(scrap)
-    adjustment_stmt = select(
-            BottleInventoryAdjustment.spec_id,
-            BottleInventoryAdjustment.zone,
-            func.coalesce(func.sum(BottleInventoryAdjustment.quantity), 0),
-        )
-    if source_id is not None:
-        adjustment_stmt = adjustment_stmt.where(or_(
-            BottleInventoryAdjustment.source_id == source_id,
-            and_(BottleInventoryAdjustment.source_id.is_(None), BottleInventoryAdjustment.zone == "GOOD"),
-        ))
-    for spec_id, zone, quantity in db.execute(
-        adjustment_stmt.group_by(BottleInventoryAdjustment.spec_id, BottleInventoryAdjustment.zone)
-    ).all():
-        if zone == "BAD":
-            continue  # Added below after subtracting posted bad outbounds.
-        item = stock.setdefault(str(spec_id), empty_stock())
-        item[{"GOOD": "good", "TEMPORARY": "temporary", "SCRAP": "scrap"}[zone]] += int(quantity)
-    outbound_quantity_stmt = (select(
-            BottleOutboundLine.spec_id,
-            func.coalesce(func.sum(BottleOutboundLine.temporary_quantity), 0),
-            func.coalesce(func.sum(BottleOutboundLine.scrap_quantity), 0),
-        )
-        .join(BottleOutbound, BottleOutbound.id == BottleOutboundLine.outbound_id)
-        .where(BottleOutbound.status == "POSTED"))
-    if source_id is not None:
-        outbound_quantity_stmt = outbound_quantity_stmt.where(BottleOutbound.source_id == source_id)
-    for spec_id, temporary, scrap in db.execute(outbound_quantity_stmt.group_by(BottleOutboundLine.spec_id)).all():
-        item = stock.setdefault(str(spec_id), empty_stock())
-        item["temporary"] = max(item["temporary"] - int(temporary), 0)
-        item["scrap"] = max(item["scrap"] - int(scrap), 0)
-    outbound_good_stmt = (select(BottleOutboundLine.spec_id, func.coalesce(func.sum(BottleOutboundLine.good_adjustment_quantity), 0))
-        .join(BottleOutbound, BottleOutbound.id == BottleOutboundLine.outbound_id)
-        .where(BottleOutbound.status == "POSTED"))
-    # Anonymous good adjustments predate customer ownership and remain one shared
-    # legacy pool, so their posted consumption must also be subtracted globally.
-    for spec_id, quantity in db.execute(outbound_good_stmt.group_by(BottleOutboundLine.spec_id)).all():
-        item = stock.setdefault(str(spec_id), empty_stock())
-        item["good"] = max(item["good"] - int(quantity), 0)
-    for spec_id, quantity in manual_bad_stock(db, source_id).items():
-        stock.setdefault(str(spec_id), empty_stock())["bad"] += quantity
+        legacy = legacy.where(BottleInventoryAdjustment.source_id == source_id)
+    for row in db.scalars(legacy):
+        item = stock.setdefault(str(row.spec_id), {key: 0 for key in
+            ("good", "bad", "temporary", "scrap", "temporary_scrap", "inspected_scrap", "legacy_scrap_adjustment")})
+        item["legacy_scrap_adjustment"] += row.quantity
+    for item in stock.values():
+        item["scrap"] = item["temporary_scrap"] + item["inspected_scrap"]
     return stock
+
+
+def dispatchable_bottle_conditions():
+    return (
+        or_(Bottle.coding_date <= china_today(), and_(Bottle.coding_date.is_(None),
+            Bottle.coded_at < datetime.combine(china_today() + timedelta(days=1), datetime.min.time()) - timedelta(hours=8))),
+        or_(Bottle.inbound_id.is_(None), select(BottleInbound.id).where(
+            BottleInbound.id == Bottle.inbound_id, BottleInbound.status == "POSTED",
+            BottleInbound.business_date <= china_today()).exists()),
+    )
 
 
 def active_inspection_exists():
@@ -1893,10 +1944,9 @@ def lock_bottle_stock(db: Session, spec_ids: list[int]) -> None:
 def oldest_verified_good_bottle(db: Session, spec_id: int, source_id: int | None, excluded_id: int):
     filters = [
         Bottle.spec_id == spec_id, Bottle.zone == "GOOD", Bottle.outbound_id.is_(None),
-        Bottle.id != excluded_id, active_inspection_exists(),
+        Bottle.id != excluded_id, active_inspection_exists(), *dispatchable_bottle_conditions(),
     ]
-    if source_id is not None:
-        filters.append(Bottle.source_id == source_id)
+    filters.append(Bottle.source_id == source_id)
     return select(Bottle).where(*filters).order_by(
         Bottle.coding_date.is_(None), Bottle.coding_date, Bottle.id
     )
@@ -1905,13 +1955,13 @@ def oldest_verified_good_bottle(db: Session, spec_id: int, source_id: int | None
 def quick_outbound_stock(db: Session, source_id: int | None = None) -> dict[str, dict[str, int]]:
     stock = bottle_outbound_availability(db, source_id)
     verified_stmt = select(Bottle.spec_id, Bottle.zone, func.count(Bottle.id)).where(
-        Bottle.zone.in_(["GOOD", "BAD"]), Bottle.outbound_id.is_(None), active_inspection_exists()
+        Bottle.zone.in_(["GOOD", "BAD"]), Bottle.outbound_id.is_(None), *dispatchable_bottle_conditions(), active_inspection_exists()
     )
     named_stmt = select(Bottle.spec_id, Bottle.zone, func.count(Bottle.id)).where(
-        Bottle.zone.in_(["GOOD", "BAD", "SCRAP"]), Bottle.outbound_id.is_(None)
+        Bottle.zone.in_(["GOOD", "BAD"]), Bottle.outbound_id.is_(None), *dispatchable_bottle_conditions()
     )
     if source_id is not None:
-        source_filter = func.coalesce(Bottle.coding_customer_id, Bottle.source_id) == source_id
+        source_filter = Bottle.source_id == source_id
         verified_stmt = verified_stmt.where(source_filter)
         named_stmt = named_stmt.where(source_filter)
     verified = {(spec_id, zone): int(quantity) for spec_id, zone, quantity in db.execute(
@@ -1934,41 +1984,47 @@ def quick_outbound_stock(db: Session, source_id: int | None = None) -> dict[str,
             item[f"verified_{label}"] = eligible
             item[label] = anonymous + eligible
         item["selectable_bad"] = min(item["bad"], named.get((spec_id, "BAD"), 0))
-        item["selectable_scrap"] = min(item["scrap"], named.get((spec_id, "SCRAP"), 0))
+        item["selectable_scrap"] = item["inspected_scrap"]
+        item["scrap"] = item["temporary_scrap"]  # Legacy quantity-only quick requests consume this pool only.
+    return stock
+
+
+def manual_quality_stock(db: Session, source_id: int | None = None, zone: str = "BAD") -> dict[int, int]:
+    # Remaining supplemental quantities are isolated by original owner and date.
+    adjustments = select(
+        BottleInventoryAdjustment.source_id, BottleInventoryAdjustment.spec_id,
+        func.coalesce(func.sum(BottleInventoryAdjustment.quantity), 0),
+    ).where(BottleInventoryAdjustment.zone == zone, BottleInventoryAdjustment.source_id.is_not(None), BottleInventoryAdjustment.business_date <= china_today())
+    consumption = select(
+        BottleOutbound.source_id, BottleOutboundLine.spec_id,
+        func.coalesce(func.sum(BottleOutboundLine.good_adjustment_quantity if zone == "GOOD" else BottleOutboundLine.bad_adjustment_quantity), 0),
+    ).join(BottleOutbound, BottleOutbound.id == BottleOutboundLine.outbound_id).where(BottleOutbound.status == "POSTED", BottleOutbound.business_date <= china_today())
+    if source_id is not None:
+        adjustments = adjustments.where(BottleInventoryAdjustment.source_id == source_id)
+        consumption = consumption.where(BottleOutbound.source_id == source_id)
+    balances = {(owner, spec): int(quantity) for owner, spec, quantity in db.execute(
+        adjustments.group_by(BottleInventoryAdjustment.source_id, BottleInventoryAdjustment.spec_id))}
+    for owner, spec, quantity in db.execute(consumption.group_by(BottleOutbound.source_id, BottleOutboundLine.spec_id)):
+        balances[owner, spec] = balances.get((owner, spec), 0) - int(quantity)
+    stock: dict[int, int] = {}
+    for (_, spec), balance in balances.items():
+        stock[spec] = stock.get(spec, 0) + max(balance, 0)
     return stock
 
 
 def manual_bad_stock(db: Session, source_id: int | None = None) -> dict[int, int]:
-    adjustment_stmt = (select(
-        BottleInventoryAdjustment.spec_id,
-        func.coalesce(func.sum(BottleInventoryAdjustment.quantity), 0),
-    ).where(BottleInventoryAdjustment.zone == "BAD"))
-    if source_id is not None:
-        adjustment_stmt = adjustment_stmt.where(BottleInventoryAdjustment.source_id == source_id)
-    stock = {
-        spec_id: int(quantity)
-        for spec_id, quantity in db.execute(
-            adjustment_stmt.group_by(BottleInventoryAdjustment.spec_id)
-        ).all()
-    }
-    outbound_stmt = (select(BottleOutboundLine.spec_id, func.coalesce(func.sum(BottleOutboundLine.bad_adjustment_quantity), 0))
-        .join(BottleOutbound, BottleOutbound.id == BottleOutboundLine.outbound_id)
-        .where(BottleOutbound.status == "POSTED"))
-    if source_id is not None:
-        outbound_stmt = outbound_stmt.where(BottleOutbound.source_id == source_id)
-    for spec_id, quantity in db.execute(outbound_stmt.group_by(BottleOutboundLine.spec_id)).all():
-        stock[spec_id] = stock.get(spec_id, 0) - int(quantity)
-    return stock
+    return manual_quality_stock(db, source_id, "BAD")
 
 
 def allocate_bottle_outbound(
     db: Session, obj: BottleOutbound, user: User, *, quick: bool = False,
     payload: BottleOutboundCreate | None = None,
 ):
+    if obj.business_date > china_today():
+        raise HTTPException(400, "出库日期不能晚于今日")
     allocations: list[tuple[Bottle, str]] = []
     selected_by_spec = {item.spec_id: item for item in payload.lines} if payload else {}
-    if quick:
-        lock_bottle_stock(db, [line.spec_id for line in obj.lines])
+    lock_bottle_stock(db, [line.spec_id for line in obj.lines])
     quantity_stock = quick_outbound_stock(db, obj.source_id) if quick else bottle_outbound_availability(db, obj.source_id)
     for line in obj.lines:
         requested = selected_by_spec.get(line.spec_id)
@@ -1980,7 +2036,8 @@ def allocate_bottle_outbound(
             Bottle.zone == "GOOD",
             Bottle.spec_id == line.spec_id,
             Bottle.outbound_id.is_(None),
-            func.coalesce(Bottle.coding_customer_id, Bottle.source_id) == obj.source_id,
+            *dispatchable_bottle_conditions(),
+            Bottle.source_id == obj.source_id,
         ]
         if quick:
             good_filters.append(active_inspection_exists())
@@ -1995,12 +2052,16 @@ def allocate_bottle_outbound(
         if line.bad_quantity > spec_stock["bad"]:
             raise HTTPException(status_code=400, detail=f"{line.spec_name} 不良品库存不足，需要 {line.bad_quantity} 只，当前可用 {spec_stock['bad']} 只")
         selected_bad_ids = requested.bad_bottle_ids if requested else []
-        bad_named_needed = len(selected_bad_ids) if quick else line.bad_quantity
+        bad_named_needed = line.bad_quantity
+        if quick:
+            bad_named_needed = len(selected_bad_ids) if selected_bad_ids else max(
+                line.bad_quantity - spec_stock.get("anonymous_bad", 0), 0)
         bad_filters = [
             Bottle.zone == "BAD",
             Bottle.spec_id == line.spec_id,
             Bottle.outbound_id.is_(None),
-            func.coalesce(Bottle.coding_customer_id, Bottle.source_id) == obj.source_id,
+            *dispatchable_bottle_conditions(),
+            Bottle.source_id == obj.source_id,
         ]
         if quick and selected_bad_ids:
             bad_filters.append(Bottle.id.in_(selected_bad_ids))
@@ -2011,9 +2072,11 @@ def allocate_bottle_outbound(
         line.bad_adjustment_quantity = line.bad_quantity - len(bad_bottles)
         if line.temporary_quantity > spec_stock["temporary"]:
             raise HTTPException(status_code=400, detail=f"{line.spec_name} 暂存库存不足，需要 {line.temporary_quantity} 只，当前可用 {spec_stock['temporary']} 只")
-        if line.scrap_quantity > spec_stock["scrap"]:
-            raise HTTPException(status_code=400, detail=f"{line.spec_name} 报废库存不足，需要 {line.scrap_quantity} 只，当前可用 {spec_stock['scrap']} 只")
+        if line.temporary_scrap_quantity > spec_stock.get("temporary_scrap", 0):
+            raise HTTPException(status_code=400, detail=f"{line.spec_name} 暂存报废库存不足，当前可用 {spec_stock.get('temporary_scrap', 0)} 只")
         selected_scrap_ids = requested.scrap_bottle_ids if requested else []
+        if len(selected_scrap_ids) != line.inspected_scrap_quantity:
+            raise HTTPException(status_code=400, detail="检后报废必须选择对应数量的瓶子")
         scrap_bottles: list[Bottle] = []
         if quick and selected_scrap_ids:
             scrap_bottles = list(db.scalars(select(Bottle).where(
@@ -2021,18 +2084,20 @@ def allocate_bottle_outbound(
                 Bottle.zone == "SCRAP",
                 Bottle.spec_id == line.spec_id,
                 Bottle.outbound_id.is_(None),
-                func.coalesce(Bottle.coding_customer_id, Bottle.source_id) == obj.source_id,
+                *dispatchable_bottle_conditions(),
+                Bottle.source_id == obj.source_id,
             ).order_by(Bottle.coding_date, Bottle.id).with_for_update()).all())
             if len(scrap_bottles) != len(selected_scrap_ids):
                 raise HTTPException(status_code=409, detail=f"{line.spec_name} 已选择的报废瓶状态已变化，请重新选择")
         allocations.extend((bottle, "GOOD") for bottle in available)
         allocations.extend((bottle, "BAD") for bottle in bad_bottles)
         allocations.extend((bottle, "SCRAP") for bottle in scrap_bottles)
+        explicit_ids = set(selected_bad_ids + selected_scrap_ids)
         for bottle in [*bad_bottles, *scrap_bottles]:
             line.allocations.append(BottleOutboundAllocation(
                 outbound_id=obj.id, bottle_id=bottle.id, body_code=bottle.body_code,
                 origin_zone=bottle.zone, source_id=obj.source_id, spec_id=bottle.spec_id,
-                allocation_method="SELECTED" if quick else "AUTO",
+                allocation_method="SELECTED" if bottle.id in explicit_ids else "AUTO",
             ))
     for bottle, original_zone in allocations:
         bottle.outbound_origin_zone = original_zone
@@ -2057,12 +2122,12 @@ def quick_outbound_bottle_candidates(
 ):
     if zone not in {"BAD", "SCRAP"}:
         raise HTTPException(status_code=400, detail="只能选择不良品或报废瓶")
-    available = quick_outbound_stock(db, source_id).get(str(spec_id), {}).get(zone.lower(), 0)
+    available = quick_outbound_stock(db, source_id).get(str(spec_id), {}).get("inspected_scrap" if zone == "SCRAP" else "bad", 0)
     if available <= 0:
         return {"items": [], "total": 0, "page": page, "page_size": page_size}
     pool_ids = select(Bottle.id).where(
         Bottle.zone == zone, Bottle.spec_id == spec_id, Bottle.outbound_id.is_(None),
-        func.coalesce(Bottle.coding_customer_id, Bottle.source_id) == source_id,
+        *dispatchable_bottle_conditions(), Bottle.source_id == source_id,
     ).order_by(Bottle.coding_date, Bottle.id).limit(available)
     stmt = select(Bottle).where(Bottle.id.in_(pool_ids)).order_by(Bottle.coding_date, Bottle.id)
     if body_code:
@@ -2088,7 +2153,7 @@ def quick_bottle_outbound(payload: BottleOutboundCreate, user: User = Depends(re
         note=payload.note,
         created_by=user.id,
     )
-    replace_bottle_outbound_lines(db, obj, payload)
+    replace_bottle_outbound_lines(db, obj, payload, quick=True)
     db.add(obj)
     db.flush()
     allocate_bottle_outbound(db, obj, user, quick=True, payload=payload)
@@ -2100,6 +2165,7 @@ def quick_bottle_outbound(payload: BottleOutboundCreate, user: User = Depends(re
 @router.get("/bottle-outbounds", response_model=PageOut[BottleOutboundOut])
 def list_bottle_outbounds(
     date_from: date | None = None, date_to: date | None = None, source_id: int | None = None,
+    spec_id: int | None = None,
     page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=100),
     _: User = Depends(require("bottle_outbound:view")), db: Session = Depends(get_db),
 ):
@@ -2112,6 +2178,8 @@ def list_bottle_outbounds(
         stmt = stmt.where(BottleOutbound.business_date <= date_to)
     if source_id is not None:
         stmt = stmt.where(BottleOutbound.source_id == source_id)
+    if spec_id is not None:
+        stmt = stmt.where(BottleOutbound.lines.any(BottleOutboundLine.spec_id == spec_id))
     return page_result(db, stmt, page, page_size)
 
 
@@ -2131,8 +2199,15 @@ def update_bottle_outbound(object_id: int, payload: BottleOutboundCreate, user: 
     obj = db.get(BottleOutbound, object_id)
     if not obj:
         raise not_found("钢瓶出库单")
-    if obj.status == "POSTED" and any(line.allocations for line in obj.lines):
-        raise HTTPException(status_code=400, detail="该出库单已绑定具体瓶号，请先撤销后再调整")
+    if obj.status == "POSTED":
+        fields = ("spec_id", "good_quantity", "bad_quantity", "temporary_quantity", "scrap_quantity", "inspected_scrap_quantity")
+        before = sorted(tuple(getattr(line, key) for key in fields) for line in obj.lines)
+        after = sorted(tuple(getattr(line, key) for key in fields) for line in payload.lines)
+        if obj.source_id != payload.source_id or obj.business_date != payload.business_date or before != after:
+            raise HTTPException(400, "已生效出库单修改单位、日期或数量须先撤销，再重新出库校验库存")
+        obj.handler = payload.handler; obj.note = payload.note; obj.updated_by = user.id
+        db.commit(); db.refresh(obj)
+        return obj
     source = db.get(BottleSource, payload.source_id)
     if not source or not source.is_active:
         raise HTTPException(status_code=400, detail="供瓶单位不存在或已停用")
@@ -2236,6 +2311,10 @@ def void_bottle_inbound(object_id: int, _: User = Depends(require("bottle_inboun
 @router.get("/bottles", response_model=PageOut[BottleOut])
 def list_bottles(
     zone: str | None = None,
+    scrap_reported: bool | None = None,
+    source_id: int | None = None,
+    include_outbound: bool = False,
+    is_outbound: bool | None = None,
     process_status: str | None = None,
     returned_to_customer: bool | None = None,
     body_code: str | None = None,
@@ -2249,10 +2328,22 @@ def list_bottles(
     db: Session = Depends(get_db),
 ):
     stmt = select(Bottle).order_by(Bottle.id.desc())
+    if scrap_reported is not None:
+        reported = Bottle.id.in_(select(ScrapReportLine.bottle_id))
+        stmt = stmt.where(reported if scrap_reported else ~reported)
+    if source_id is not None:
+        stmt = stmt.where(Bottle.source_id == source_id)
     if returned_to_customer is not None:
         stmt = stmt.where(Bottle.returned_to_customer.is_(returned_to_customer))
     if zone:
-        stmt = stmt.where(Bottle.zone == zone)
+        if include_outbound and zone in {"BAD", "SCRAP"}:
+            stmt = stmt.where(or_(Bottle.zone == zone, and_(Bottle.zone == "OUTBOUND",
+                Bottle.outbound_origin_zone == zone,
+                Bottle.outbound_id.in_(select(BottleOutbound.id).where(BottleOutbound.status == "POSTED")))))
+        else:
+            stmt = stmt.where(Bottle.zone == zone)
+    if is_outbound is not None:
+        stmt = stmt.where(Bottle.zone == "OUTBOUND" if is_outbound else Bottle.zone != "OUTBOUND")
     if process_status:
         stmt = stmt.where(Bottle.process_status == process_status)
     if body_code:
@@ -2298,7 +2389,7 @@ def bottle_lifecycle(
     )).order_by(BottleOutboundCorrection.id.desc())).all()
     correction_option = None
     if outbound and outbound.status == "POSTED" and bottle.zone == "OUTBOUND" and bottle.outbound_origin_zone == "GOOD":
-        anonymous = quick_outbound_stock(db).get(str(bottle.spec_id), {}).get("anonymous_good", 0)
+        anonymous = quick_outbound_stock(db, outbound.source_id).get(str(bottle.spec_id), {}).get("anonymous_good", 0)
         candidate = db.scalar(oldest_verified_good_bottle(db, bottle.spec_id, outbound.source_id, bottle.id).limit(1))
         correction_option = {
             "anonymous_good": anonymous,
@@ -2386,7 +2477,9 @@ def restore_outbound_bottle_to_good(
     if not line or line.good_quantity <= 0 or line.good_adjustment_quantity >= line.good_quantity:
         raise HTTPException(status_code=409, detail="出库单良品明细与钢瓶关联不一致，请先核对单据")
     lock_bottle_stock(db, [bottle.spec_id])
-    anonymous = quick_outbound_stock(db).get(str(bottle.spec_id), {}).get("anonymous_good", 0)
+    if outbound.source_id is None:
+        raise HTTPException(400, "历史出库单缺少供瓶单位，请先核对归属")
+    anonymous = quick_outbound_stock(db, outbound.source_id).get(str(bottle.spec_id), {}).get("anonymous_good", 0)
     replacement = None
     if anonymous >= 1:
         line.good_adjustment_quantity += 1
@@ -2428,10 +2521,13 @@ def coding_summary(
     coded_by: int | None = None,
     body_code: str | None = None,
     coding_customer_id: int | None = None,
+    spec_ids: list[int] | None = Query(default=None),
     _: User = Depends(require_any("coding:view", "quick_entry:view")),
     db: Session = Depends(get_db),
 ):
     filters = [Bottle.coding_date >= date_from, Bottle.coding_date <= date_to]
+    if spec_ids is not None:
+        filters.append(Bottle.spec_id.in_(spec_ids))
     if coding_customer_id:
         filters.append(func.coalesce(Bottle.coding_customer_id, Bottle.source_id) == coding_customer_id)
     if coded_by:
@@ -2451,11 +2547,27 @@ def coding_summary(
     return {"date_from": date_from, "date_to": date_to, "total": sum(item["quantity"] for item in items), "items": items}
 
 
-def coding_suspect_condition():
+def coding_year_mismatch_condition(model=Bottle):
+    year_suffix = func.substr((func.extract("year", model.manufacture_date).cast(Integer) + 10000).cast(String), 4, 2)
+    return and_(
+        func.length(func.trim(model.body_code)) == 12,
+        model.manufacture_date.is_not(None),
+        func.substr(func.trim(model.body_code), 4, 2) != year_suffix,
+    )
+
+
+def validate_coding_year(body_code: str, manufacture_date: date | None):
+    code = body_code.strip()
+    if len(code) == 12 and manufacture_date and code[3:5] != f"{manufacture_date.year % 100:02d}":
+        raise HTTPException(status_code=400, detail="瓶身编号第 4、5 位与生产年份后两位不一致，请核对后保存")
+
+
+def coding_suspect_condition(model=Bottle):
     return or_(
-        func.length(Bottle.body_code) > 13,
-        func.coalesce(func.trim(Bottle.manufacturer), "") == "",
-        Bottle.manufacture_date.is_(None),
+        func.length(func.trim(model.body_code)) != 12,
+        coding_year_mismatch_condition(model),
+        func.coalesce(func.trim(model.manufacturer), "") == "",
+        model.manufacture_date.is_(None),
     )
 
 
@@ -2465,6 +2577,7 @@ def coding_review_bottles(
     date_to: date = Query(default_factory=china_today),
     body_code: str | None = None,
     coding_customer_id: int | None = None,
+    spec_ids: list[int] | None = Query(default=None),
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
     _: User = Depends(require("coding:view")),
@@ -2473,13 +2586,15 @@ def coding_review_bottles(
     if date_from > date_to:
         raise HTTPException(status_code=422, detail="开始日期不能晚于结束日期")
     filters = [Bottle.coding_date >= date_from, Bottle.coding_date <= date_to]
+    if spec_ids is not None:
+        filters.append(Bottle.spec_id.in_(spec_ids))
     if body_code and body_code.strip():
         filters.append(Bottle.body_code.ilike(f"%{body_code.strip()}%"))
     if coding_customer_id:
         filters.append(func.coalesce(Bottle.coding_customer_id, Bottle.source_id) == coding_customer_id)
     suspect = coding_suspect_condition()
     stmt = select(Bottle).where(*filters).order_by(
-        case((suspect, 0), else_=1), Bottle.coding_date, Bottle.coding_sequence, Bottle.id,
+        case((func.length(func.trim(Bottle.body_code)) < 10, 2), (suspect, 0), else_=1), Bottle.coding_date, Bottle.coding_sequence, Bottle.id,
     )
     result = page_result(db, stmt, page, page_size)
     result["suspect_count"] = db.scalar(select(func.count(Bottle.id)).where(*filters, suspect)) or 0
@@ -2496,7 +2611,7 @@ def coding_today_bottles(
     return db.scalars(
         select(Bottle)
         .where(Bottle.coding_date == target_date)
-        .order_by(case((suspect, 0), else_=1), Bottle.coding_sequence, Bottle.id)
+        .order_by(case((func.length(func.trim(Bottle.body_code)) < 10, 2), (suspect, 0), else_=1), Bottle.coding_sequence, Bottle.id)
     ).all()
 
 
@@ -2591,7 +2706,7 @@ def coding_good_bottles(date: date = Query(...), _: User = Depends(require_any("
     return [{"id": bottle.id, "body_code": bottle.body_code, "manufacture_date": bottle.manufacture_date, "volume": volume or Decimal(0), "manufacturer": bottle.manufacturer} for bottle, volume in rows]
 
 
-def inspection_document_candidates(db: Session, inspection_date: date | list[date], source_id: int | None = None):
+def inspection_document_candidates(db: Session, inspection_date: date | list[date], source_id: int | None = None, spec_ids: list[int] | None = None):
     stmt = (
         select(Bottle, BottleSpec.volume, BottleSource.name)
         .join(BottleSpec, Bottle.spec_id == BottleSpec.id)
@@ -2608,6 +2723,8 @@ def inspection_document_candidates(db: Session, inspection_date: date | list[dat
     )
     if source_id is not None:
         stmt = stmt.where(func.coalesce(Bottle.coding_customer_id, Bottle.source_id) == source_id)
+    if spec_ids is not None:
+        stmt = stmt.where(Bottle.spec_id.in_(spec_ids))
     return db.execute(stmt).all()
 
 
@@ -2686,6 +2803,8 @@ def claimed_inspection_bottle_ids(db: Session) -> set[int]:
 @router.get("/inspection-documents/generation-dates")
 def inspection_generation_dates(
     month: str = Query(..., pattern=r"^\d{4}-\d{2}$"),
+    customer_id: int | None = Query(default=None, ge=1),
+    spec_ids: list[int] | None = Query(default=None),
     _: User = Depends(require("inspection_documents:create")), db: Session = Depends(get_db),
 ):
     try:
@@ -2693,22 +2812,33 @@ def inspection_generation_dates(
     except ValueError:
         raise HTTPException(status_code=422, detail="月份格式无效")
     next_month = (first_day.replace(day=28) + timedelta(days=4)).replace(day=1)
-    generated_dates = {day for document in regular_inspection_documents(db) for day in document.source_dates}
+    if customer_id is not None:
+        customer = db.get(BottleSource, customer_id)
+        if not customer or not customer.is_active:
+            raise HTTPException(status_code=400, detail="请选择启用的客户")
     claimed_ids = claimed_inspection_bottle_ids(db)
-    rows = db.execute(select(Bottle.good_entry_date, func.coalesce(Bottle.coding_customer_id, Bottle.source_id), Bottle.id).where(
+    stmt = select(Bottle.good_entry_date, func.coalesce(Bottle.coding_customer_id, Bottle.source_id), Bottle.id).where(
         Bottle.zone == "GOOD", Bottle.good_entry_date >= first_day, Bottle.good_entry_date < next_month,
-    )).all()
+    )
+    if customer_id is not None:
+        stmt = stmt.where(func.coalesce(Bottle.coding_customer_id, Bottle.source_id) == customer_id)
+    if spec_ids is not None:
+        stmt = stmt.where(Bottle.spec_id.in_(spec_ids))
+    rows = db.execute(stmt).all()
     by_date: dict[date, list] = {}
+    generated_dates = set()
     for day, source_id, bottle_id in rows:
         if bottle_id not in claimed_ids:
             by_date.setdefault(day, []).append(source_id)
+        else:
+            generated_dates.add(day)
     days = []
     day = first_day
     while day < next_month:
         sources = by_date.get(day, [])
         generated = day in generated_dates
         days.append({"date": day, "quantity": len(sources), "customer_count": len(set(sources)),
-                     "generated": generated, "selectable": bool(sources) and not generated})
+                     "generated": generated, "selectable": bool(sources)})
         day += timedelta(days=1)
     return days
 
@@ -2782,7 +2912,7 @@ def export_inspection_document_xls(
         raise HTTPException(status_code=400, detail="请先统一设置检验人员")
     if kind == "unverified" and not any(line.is_unverified for line in document.lines):
         raise HTTPException(status_code=400, detail="当前检验单没有标黄的未经系统验证钢瓶")
-    matching_lines = [line for line in document.lines if kind == "full" or line.is_unverified == (kind == "unverified")]
+    matching_lines = [line for line in document.lines if kind == "full" or (line.is_unverified if kind == "unverified" else not line.is_unverified and line.inspection_result == "GOOD")]
     effective_export_date = export_date or document.export_dates.get(f"xls:{kind}") or next(
         (line.inspection_time for line in matching_lines if line.inspection_time), china_today(),
     )
@@ -3316,7 +3446,7 @@ def export_inspection_document_bottle_reports(
         raise HTTPException(status_code=400, detail="已作废检验单不能导出")
     if not document.customer_name.strip():
         raise HTTPException(status_code=400, detail="请先统一设置客户/充装单位")
-    eligible_lines = [line for line in document.lines if not line.is_unverified]
+    eligible_lines = [line for line in document.lines if not line.is_unverified and line.inspection_result == "GOOD"]
     if not eligible_lines:
         raise HTTPException(status_code=400, detail="检验单中没有未被上游驳回的钢瓶")
     if len(eligible_lines) > 9999:
@@ -3398,8 +3528,8 @@ def export_inspection_document_bottle_report(
     line = next((item for item in document.lines if item.id == line_id), None)
     if not line:
         raise not_found("检验单钢瓶")
-    if line.is_unverified:
-        raise HTTPException(status_code=400, detail="被上游驳回的钢瓶不能导出单瓶检测报告")
+    if line.is_unverified or line.inspection_result != "GOOD":
+        raise HTTPException(status_code=400, detail="被上游驳回、不良品或报废钢瓶不能导出合格单瓶检测报告")
     if line.sequence > 9999:
         raise HTTPException(status_code=400, detail="单瓶报告序号不能超过 9999")
     spec = report_spec_for_inspection_line(db, line)
@@ -3540,20 +3670,22 @@ def generate_inspection_documents(db: Session, inspection_date: date, user: User
 
 
 def generate_merged_inspection_documents(
-    db: Session, dates: list[date], inspection_date: date, user: User,
+    db: Session, dates: list[date], inspection_date: date, user: User, customer_id: int,
+    spec_ids: list[int] | None = None,
 ) -> list[InspectionDocument]:
     if db.bind and db.bind.dialect.name == "postgresql":
         db.execute(text("SELECT pg_advisory_xact_lock(902612)"))
     dates = sorted(set(dates))
-    generated_dates = {day for document in regular_inspection_documents(db) for day in document.source_dates}
-    conflicts = generated_dates.intersection(dates)
-    if conflicts:
-        raise HTTPException(status_code=409, detail="以下日期已有检验单，请刷新后重新选择：" + "、".join(day.isoformat() for day in sorted(conflicts)))
+    customer = db.get(BottleSource, customer_id)
+    if not customer or not customer.is_active:
+        raise HTTPException(status_code=400, detail="请选择启用的客户")
+    if spec_ids is not None and set(spec_ids) - set(db.scalars(select(BottleSpec.id).where(BottleSpec.id.in_(spec_ids)))):
+        raise HTTPException(status_code=400, detail="所选瓶子规格不存在，请刷新后重试")
     claimed_ids = claimed_inspection_bottle_ids(db)
-    rows = [row for row in inspection_document_candidates(db, dates) if row[0].id not in claimed_ids]
+    rows = [row for row in inspection_document_candidates(db, dates, customer_id, spec_ids) if row[0].id not in claimed_ids]
     available_dates = {row[0].good_entry_date for row in rows}
     if set(dates) - available_dates:
-        raise HTTPException(status_code=400, detail="以下日期没有可生成检验单的良品钢瓶：" + "、".join(day.isoformat() for day in sorted(set(dates) - available_dates)))
+        raise HTTPException(status_code=400, detail="该客户以下日期没有尚未生成有效检验单的良品钢瓶，请刷新后重新选择：" + "、".join(day.isoformat() for day in sorted(set(dates) - available_dates)))
     by_source: dict[int, list] = {}
     for row in rows:
         by_source.setdefault(row[0].effective_coding_customer_id, []).append(row)
@@ -3572,6 +3704,7 @@ def generate_merged_inspection_documents(
         document = InspectionDocument(
             document_no=document_no, inspection_date=inspection_date,
             generation_dates=[day.isoformat() for day in dates], source_id=source_id,
+            generation_spec_ids=sorted(set(spec_ids)) if spec_ids is not None else None,
             customer_name=by_source[source_id][0][2], status="ACTIVE", created_by=user.id,
         )
         add_inspection_document_lines(document, by_source[source_id])
@@ -3588,7 +3721,7 @@ def create_inspection_documents_by_source(
     payload: InspectionDocumentGenerate, user: User = Depends(require("inspection_documents:create")), db: Session = Depends(get_db),
 ):
     if payload.inspection_dates is not None:
-        return generate_merged_inspection_documents(db, payload.inspection_dates, payload.document_date, user)
+        return generate_merged_inspection_documents(db, payload.inspection_dates, payload.document_date, user, payload.customer_id, payload.spec_ids)
     return generate_inspection_documents(db, payload.inspection_date, user)
 
 
@@ -3610,7 +3743,7 @@ def sync_inspection_document(object_id: int, _: User = Depends(require("inspecti
         raise HTTPException(status_code=400, detail="旧版混合来源检验单不能直接同步，请先核对供瓶单位")
     own_ids = {line.bottle_id for line in document.lines}
     claimed_ids = claimed_inspection_bottle_ids(db) - own_ids
-    candidates = inspection_document_candidates(db, document.source_dates, document.source_id)
+    candidates = inspection_document_candidates(db, document.source_dates, document.source_id, document.generation_spec_ids)
     added = add_inspection_document_lines(document, [row for row in candidates if row[0].id not in claimed_ids])
     if added:
         document.updated_at = datetime.utcnow()
@@ -3708,7 +3841,8 @@ def split_inspection_document(object_id: int, payload: InspectionDocumentSplitCr
             version += 1
             document_no = f"{base_no}-{version:02d}"
         target = InspectionDocument(document_no=document_no, inspection_date=document.inspection_date,
-                                    source_id=customer.id, customer_name=customer.name, generation_dates=[],
+                                    source_id=customer.id, customer_name=customer.name, generation_dates=list(document.generation_dates or []),
+                                    generation_spec_ids=document.generation_spec_ids,
                                     inspector_id=document.inspector_id, inspector_name=document.inspector_name,
                                     created_by=user.id, status="ACTIVE")
         db.add(target)
@@ -3796,6 +3930,84 @@ def update_inspection_document(object_id: int, payload: InspectionDocumentUpdate
     if document.is_archived and inspector:
         for line in document.lines:
             line.inspector_name = document.inspector_name
+    db.commit()
+    db.refresh(document)
+    return document
+
+
+def inspection_stock_lines(db: Session, bottle_id: int):
+    lines = list(db.scalars(select(InspectionDocumentLine).where(InspectionDocumentLine.bottle_id == bottle_id)))
+    seen = {line.id for line in lines}
+    frontier = seen
+    while frontier:
+        children = list(db.scalars(select(InspectionDocumentLine).where(InspectionDocumentLine.source_line_id.in_(frontier))))
+        additions = [line for line in children if line.id not in seen]
+        lines.extend(additions)
+        frontier = {line.id for line in additions}
+        seen.update(frontier)
+    return lines
+
+
+@router.put("/inspection-documents/{object_id}/lines/{line_id}/quality", response_model=InspectionDocumentOut)
+def update_inspection_line_quality(
+    object_id: int, line_id: int, payload: InspectionDocumentLineQualityUpdate,
+    user: User = Depends(require_any("inspection:create", "bottle_lifecycle:update")),
+    _: User = Depends(require("inspection_documents:view")), db: Session = Depends(get_db),
+):
+    line = db.get(InspectionDocumentLine, line_id)
+    if not line or line.document_id != object_id:
+        raise not_found("检验单钢瓶")
+    bottle = line.stock_bottle
+    if not bottle:
+        raise HTTPException(status_code=400, detail="该历史明细没有关联真实库存钢瓶，不能转入质量库")
+    bottle_id, spec_id = bottle.id, bottle.spec_id
+    # Same stock-before-bottle order as outbound. Lock documents before bottles,
+    # matching document edits; revalidate links after taking the bottle lock.
+    lock_bottle_stock(db, [spec_id])
+    related = inspection_stock_lines(db, bottle_id)
+    document_ids = {item.document_id for item in related}
+    documents = list(db.scalars(select(InspectionDocument).where(InspectionDocument.id.in_(document_ids))
+        .order_by(InspectionDocument.id).with_for_update().execution_options(populate_existing=True)))
+    document = next((item for item in documents if item.id == object_id), None)
+    if not document or document.status != "ACTIVE":
+        raise HTTPException(status_code=400, detail="只有有效检验单可以调整关联钢瓶的质量状态")
+    bottle = db.scalar(select(Bottle).where(Bottle.id == bottle_id).with_for_update().execution_options(populate_existing=True))
+    if not bottle or bottle.spec_id != spec_id:
+        raise HTTPException(status_code=409, detail="库存钢瓶已变化，请刷新后重试")
+    db.refresh(line)
+    related = inspection_stock_lines(db, bottle_id)
+    if line.document_id != object_id or line.stock_bottle_id != bottle_id or {item.document_id for item in related} != document_ids:
+        raise HTTPException(status_code=409, detail="检验单关联已变化，请刷新后重试")
+    if bottle.outbound_id is not None or bottle.zone not in {"GOOD", "BAD", "SCRAP"}:
+        raise HTTPException(status_code=400, detail="已出库或不在质量库的钢瓶不能从检验单调整状态")
+    if bottle.zone == payload.zone:
+        return document  # Idempotent retries must never add scrap stock twice.
+    if bottle.zone != payload.expected_zone:
+        raise HTTPException(status_code=409, detail="钢瓶质量状态已变化，请刷新后重试")
+    if bottle.zone == "SCRAP":
+        raise HTTPException(status_code=400, detail="报废钢瓶不能直接改为不良品")
+    old_zone = bottle.zone
+    note = f"检验单 {document.document_no}：{bottle.body_code}，{old_zone} 转 {payload.zone}"
+    if payload.note:
+        note += "；" + payload.note
+    if payload.zone == "SCRAP":
+        db.add(BottleInventoryAdjustment(business_date=china_today(), source_id=bottle.source_id,
+            spec_id=bottle.spec_id, zone="SCRAP", scrap_stock_kind="INSPECTED", quantity=1, note=note, created_by=user.id))
+    bottle.zone = payload.zone
+    bottle.process_status = "INSPECTED"
+    bottle.inspection_result = "BAD"
+    bottle.good_entry_date = None
+    bottle.returned_to_customer = False
+    bottle.inspection_note = note
+    bottle.inspected_by = user.id
+    bottle.inspected_at = datetime.utcnow()
+    active_ids = {item.id for item in documents if item.status == "ACTIVE"}
+    for item in related:
+        if item.document_id in active_ids:
+            item.inspection_result = "BAD"
+    for item in documents:
+        if item.id in active_ids:
+            item.updated_at = datetime.utcnow()
     db.commit()
     db.refresh(document)
     return document
@@ -3942,7 +4154,7 @@ def reimport_inspection_document(
         line.manufacture_date = row["manufacture_date"]
         line.manufacturer = row["manufacturer"]
         line.device_category = row["device_category"]
-        line.inspection_result = row["inspection_result"]
+        line.inspection_result = "BAD" if line.stock_zone in {"BAD", "SCRAP"} else row["inspection_result"]
         line.inspector_name = row["inspector_name"]
         if line.id in bottles_by_line:
             bottle = bottles_by_line[line.id]
@@ -4102,7 +4314,7 @@ def filtered_unverified_bottles(
     return stmt
 
 
-@router.get("/unverified-bottles", response_model=PageOut[UnverifiedBottleOut])
+@router.get("/unverified-bottles", response_model=UnverifiedBottleReviewPageOut)
 def list_unverified_bottles(
     document_no: str | None = None,
     body_code: str | None = None,
@@ -4114,7 +4326,14 @@ def list_unverified_bottles(
     db: Session = Depends(get_db),
 ):
     stmt = filtered_unverified_bottles(document_no, body_code, date_from, date_to)
-    return page_result(db, stmt, page, page_size)
+    suspect = coding_suspect_condition(UnverifiedBottle)
+    stmt = stmt.order_by(None).order_by(
+        case((func.length(func.trim(UnverifiedBottle.body_code)) < 10, 2), (suspect, 0), else_=1),
+        InspectionDocument.inspection_date.desc(), InspectionDocument.id.desc(), UnverifiedBottle.sequence, UnverifiedBottle.id,
+    )
+    result = page_result(db, stmt, page, page_size)
+    result["suspect_count"] = db.scalar(select(func.count()).select_from(stmt.order_by(None).where(suspect).subquery())) or 0
+    return result
 
 
 @router.get("/unverified-bottles/export-xls")
@@ -4224,6 +4443,10 @@ def update_unverified_bottle(
         raise not_found("未经系统验证钢瓶")
     if not payload.model_fields_set or payload.model_fields_set - {"body_code", "manufacture_date", "manufacturer"}:
         raise HTTPException(status_code=400, detail="这里只能更正瓶身编号、生产日期和生产厂家")
+    validate_coding_year(
+        (payload.body_code or "") if "body_code" in payload.model_fields_set else record.body_code,
+        payload.manufacture_date if "manufacture_date" in payload.model_fields_set else record.manufacture_date,
+    )
     update_inspection_document_line(record.inspection_document_id, record.inspection_line_id, payload, user, db)
     db.refresh(record)
     return record
@@ -4320,6 +4543,33 @@ def inspection_bottles(page: int = Query(1, ge=1), page_size: int = Query(20, ge
     return page_result(db, select(Bottle).order_by(Bottle.process_status, Bottle.id.desc()), page, page_size)
 
 
+@router.get("/good-stocktaking", response_model=GoodStocktakingOut)
+def good_stocktaking(response: Response, _: User = Depends(require("bottle_zones:view")),
+                     db: Session = Depends(get_db)):
+    business_date = china_today()
+    balances = stock_at(db, business_date)
+    groups = sorted((owner, spec, quantity) for (owner, spec, zone), quantity in balances.items()
+                    if owner is not None and spec is not None and zone == "GOOD" and quantity > 0)
+    if any(quantity > 9007199254740991 for _, _, quantity in groups):
+        raise HTTPException(500, "库存数量超出安全计算范围，请联系管理员核查")
+    sources = {item.id: item for item in db.scalars(select(BottleSource).where(
+        BottleSource.id.in_({owner for owner, _, _ in groups}))).all()} if groups else {}
+    specs = {item.id: item for item in db.scalars(select(BottleSpec).where(
+        BottleSpec.id.in_({spec for _, spec, _ in groups}))).all()} if groups else {}
+    rows = []
+    for owner, spec, quantity in groups:
+        source, specification = sources.get(owner), specs.get(spec)
+        rows.append({"source_id": owner,
+                     "source_name": (source.name or "").strip() if source and (source.name or "").strip() else f"单位 #{owner}",
+                     "source_active": source.is_active if source else None,
+                     "spec_id": spec,
+                     "spec_name": (specification.name or "").strip() if specification and (specification.name or "").strip() else f"规格 #{spec}",
+                     "spec_active": specification.is_active if specification else None,
+                     "book_quantity": quantity})
+    response.headers["Cache-Control"] = "no-store"
+    return {"business_date": business_date, "generated_at": datetime.now(ZoneInfo("Asia/Shanghai")), "rows": rows}
+
+
 @router.get("/bottle-zones")
 def bottle_zones(
     zone: str | None = None,
@@ -4337,8 +4587,6 @@ def bottle_zones(
     pending_total = sum(item.pending_quantity for item in active_inbounds)
     outbound_stock = bottle_outbound_availability(db)
     manual_bad_by_spec = manual_bad_stock(db)
-    adjustment_good = db.scalar(select(func.coalesce(func.sum(BottleInventoryAdjustment.quantity), 0)).where(BottleInventoryAdjustment.zone == "GOOD")) or 0
-    used_adjustment_good = db.scalar(select(func.coalesce(func.sum(BottleOutboundLine.good_adjustment_quantity), 0)).join(BottleOutbound, BottleOutbound.id == BottleOutboundLine.outbound_id).where(BottleOutbound.status == "POSTED")) or 0
     stock_by_spec = []
     for spec in db.scalars(select(BottleSpec).order_by(BottleSpec.sort_order, BottleSpec.id)).all():
         quantities = outbound_stock.get(str(spec.id), {"good": 0, "bad": 0, "temporary": 0, "scrap": 0})
@@ -4351,6 +4599,8 @@ def bottle_zones(
                 "good": quantities["good"],
                 "temporary": quantities["temporary"],
                 "scrap": quantities["scrap"],
+                "temporary_scrap": quantities.get("temporary_scrap", 0),
+                "inspected_scrap": quantities.get("inspected_scrap", 0),
                 "bad": bad_quantity,
                 "total": total_quantity,
             })
@@ -4372,7 +4622,7 @@ def bottle_zones(
             "good": sum(item["good"] for item in outbound_stock.values()),
             "bad": sum(item["bad"] for item in outbound_stock.values()),
         },
-        "manual_good": max(int(adjustment_good) - int(used_adjustment_good), 0),
+        "manual_good": sum(manual_quality_stock(db, zone="GOOD").values()),
         "manual_bad": sum(manual_bad_by_spec.values()),
         "stock_by_spec": stock_by_spec,
         "adjustments": [BottleInventoryAdjustmentOut.model_validate(item) for item in db.scalars(select(BottleInventoryAdjustment).order_by(BottleInventoryAdjustment.business_date.desc(), BottleInventoryAdjustment.id.desc()).limit(50)).all()],
@@ -4388,20 +4638,18 @@ def create_bottle_inventory_adjustment(payload: BottleInventoryAdjustmentCreate,
     spec = db.get(BottleSpec, payload.spec_id)
     if not spec or not spec.is_active:
         raise HTTPException(status_code=400, detail="钢瓶规格不存在或已停用")
+    lock_bottle_stock(db, [payload.spec_id])
     adjustment_data = payload.model_dump()
-    if payload.source_id is None and payload.zone != "GOOD":
-        default_source = db.scalar(select(BottleSource).where(BottleSource.is_active.is_(True)).order_by(
-            BottleSource.is_default.desc(), BottleSource.sort_order, BottleSource.id
-        ).limit(1))
-        if default_source:
-            adjustment_data["source_id"] = default_source.id
-    if adjustment_data["source_id"] is not None and not db.get(BottleSource, adjustment_data["source_id"]):
-        raise HTTPException(status_code=400, detail="供瓶单位不存在")
+    source = db.get(BottleSource, payload.source_id) if payload.source_id is not None else None
+    if not source or not source.is_active:
+        raise HTTPException(status_code=400, detail="请选择库存归属的启用供瓶单位，良品补录也必须明确归属")
+    if payload.business_date > china_today():
+        raise HTTPException(status_code=400, detail="库存调整日期不能晚于今日")
     if payload.quantity < 0:
-        if payload.zone == "BAD":
-            current_quantity = manual_bad_stock(db, adjustment_data["source_id"]).get(payload.spec_id, 0)
+        if payload.zone in {"GOOD", "BAD"}:
+            current_quantity = manual_quality_stock(db, adjustment_data["source_id"], payload.zone).get(payload.spec_id, 0)
         else:
-            stock_key = {"GOOD": "good", "TEMPORARY": "temporary", "SCRAP": "scrap"}[payload.zone]
+            stock_key = {"GOOD": "good", "TEMPORARY": "temporary", "SCRAP": "temporary_scrap"}[payload.zone]
             current_quantity = bottle_outbound_availability(db, adjustment_data["source_id"]).get(str(payload.spec_id), {}).get(stock_key, 0)
         deduction = abs(payload.quantity)
         if deduction > current_quantity:
@@ -4424,11 +4672,16 @@ def delete_bottle_inventory_adjustment(adjustment_id: int, user: User = Depends(
     adjustment = db.get(BottleInventoryAdjustment, adjustment_id)
     if not adjustment:
         raise HTTPException(status_code=404, detail="库存调整记录不存在")
+    if adjustment.source_id is None:
+        raise HTTPException(400, "历史补录待确认归属，请先核对，不能从其他单位库存扣减或删除")
+    lock_bottle_stock(db, [adjustment.spec_id])
+    if adjustment.zone == "SCRAP" and adjustment.scrap_stock_kind != "TEMPORARY":
+        raise HTTPException(status_code=400, detail="检后报废或历史未分类记录不能作为暂存库存补录删除，请核对原业务记录")
     if adjustment.quantity > 0:
-        if adjustment.zone == "BAD":
-            current_quantity = manual_bad_stock(db, adjustment.source_id).get(adjustment.spec_id, 0)
+        if adjustment.zone in {"GOOD", "BAD"}:
+            current_quantity = manual_quality_stock(db, adjustment.source_id, adjustment.zone).get(adjustment.spec_id, 0)
         else:
-            stock_key = {"GOOD": "good", "TEMPORARY": "temporary", "SCRAP": "scrap"}[adjustment.zone]
+            stock_key = {"GOOD": "good", "TEMPORARY": "temporary", "SCRAP": "temporary_scrap"}[adjustment.zone]
             current_quantity = bottle_outbound_availability(db, adjustment.source_id).get(str(adjustment.spec_id), {}).get(stock_key, 0)
         if adjustment.quantity > current_quantity:
             zone_name = {"GOOD": "良品", "TEMPORARY": "暂存", "SCRAP": "报废", "BAD": "不良品补录"}[adjustment.zone]
@@ -4445,6 +4698,8 @@ def create_coding(payload: BottleCodingCreate, user: User = Depends(require("cod
     inbound = db.scalar(select(BottleInbound).where(BottleInbound.id == payload.inbound_id).with_for_update())
     if not inbound or inbound.status != "POSTED":
         raise HTTPException(status_code=400, detail="入库批次不存在或尚未确认")
+    if inbound.source_id != payload.source_id:
+        raise HTTPException(status_code=400, detail="抄码供瓶单位必须与所选入库批次一致")
     line = next((item for item in inbound.lines if item.spec_id == payload.spec_id), None)
     if not line or remaining_for_line(db, line) <= 0:
         raise HTTPException(status_code=400, detail="该批次对应规格的待检测数量已全部抄码")
@@ -4481,6 +4736,12 @@ def quick_bottle_entry(payload: QuickEntryCreate, user: User = Depends(require("
     source = db.get(BottleSource, payload.source_id) if payload.source_id is not None else None
     if payload.source_id is not None and (not source or not source.is_active):
         raise HTTPException(status_code=400, detail="请选择一个启用的供瓶单位")
+    code_length = len(payload.body_code.strip())
+    if code_length == 11:
+        raise HTTPException(status_code=400, detail="编号为 11 位，疑似漏码，请核对后保存")
+    if code_length > 12:
+        raise HTTPException(status_code=400, detail="编号超过 12 位，请核对后保存")
+    validate_coding_year(payload.body_code, payload.manufacture_date)
     if db.scalar(select(Bottle.id).where(Bottle.body_code == payload.body_code.strip())):
         raise HTTPException(status_code=409, detail="瓶身编号已存在")
     if source and payload.inbound_id is None:
@@ -4543,13 +4804,18 @@ def update_coding(object_id: int, payload: BottleCodingUpdate, _: User = Depends
     obj = db.scalar(select(Bottle).where(Bottle.id == object_id).with_for_update())
     if not obj:
         raise not_found("钢瓶")
-    if obj.zone == "BAD":
-        raise HTTPException(status_code=400, detail="不良品钢瓶请先恢复为良品再修改抄码信息")
     spec = db.get(BottleSpec, payload.spec_id)
     source = db.get(BottleSource, payload.source_id)
-    if not spec or not spec.is_active or not source or not source.is_active:
+    if not spec or not source or (payload.spec_id != obj.spec_id and not spec.is_active) or (payload.source_id != obj.source_id and not source.is_active):
         raise HTTPException(status_code=400, detail="供瓶单位或瓶子规格不存在或已停用")
+    if obj.inbound_id and payload.source_id != obj.source_id:
+        inbound = db.get(BottleInbound, obj.inbound_id)
+        if not inbound or inbound.source_id != payload.source_id:
+            raise HTTPException(400, "供瓶单位必须与关联入库批次一致")
     body_code = payload.body_code.strip()
+    if not body_code:
+        raise HTTPException(status_code=400, detail="瓶身编号不能为空")
+    validate_coding_year(body_code, payload.manufacture_date)
     manufacturer = (payload.manufacturer or "").strip()
     active_lines = db.scalars(
         select(InspectionDocumentLine)
@@ -4560,20 +4826,21 @@ def update_coding(object_id: int, payload: BottleCodingUpdate, _: User = Depends
     ).all()
     if active_lines and (payload.source_id != obj.source_id or payload.spec_id != obj.spec_id):
         raise HTTPException(status_code=400, detail="该钢瓶已进入检验单，只能在此更正编号、生产日期和生产厂家")
+    if (obj.outbound_id is not None or obj.zone == "OUTBOUND") and (payload.source_id != obj.source_id or payload.spec_id != obj.spec_id):
+        raise HTTPException(status_code=400, detail="已出库钢瓶只能更正编号、生产日期和生产厂家，不能更改库存归属或规格")
     for line in active_lines:
         document = line.document
         if payload.manufacture_date and payload.manufacture_date > document.inspection_date:
             raise HTTPException(status_code=400, detail=f"生产日期不能晚于检验单 {document.document_no} 的检验日期")
         if any(item.id != line.id and item.body_code.casefold() == body_code.casefold() for item in document.lines):
             raise HTTPException(status_code=400, detail=f"检验单 {document.document_no} 中已存在相同产品编号")
-        if line.unverified_record and line.unverified_record.status == "RETRYING":
-            raise HTTPException(status_code=409, detail="该钢瓶已转入重检单，请在重检单中更正")
     obj.body_code = body_code
     obj.manufacture_date = payload.manufacture_date
     obj.manufacturer = manufacturer or None
     obj.source_id = payload.source_id
+    if obj.spec_id != payload.spec_id:
+        obj.inspection_price = spec.inspection_price
     obj.spec_id = payload.spec_id
-    obj.inspection_price = spec.inspection_price
     documents = {}
     for line in active_lines:
         line.body_code = body_code
@@ -4593,6 +4860,8 @@ def delete_coding(object_id: int, _: User = Depends(require("coding:delete")), d
     obj = db.get(Bottle, object_id)
     if not obj:
         raise not_found("钢瓶")
+    if obj.scrap_report_id is not None:
+        raise HTTPException(status_code=400, detail="该钢瓶已出报废报告，不能撤销抄码")
     if obj.outbound_id is not None or obj.zone == "OUTBOUND":
         raise HTTPException(status_code=400, detail="该钢瓶已经出库，请先撤销对应出库单")
     if obj.inspection_document_status == "INSPECTED":
@@ -4628,22 +4897,44 @@ def inspect_bottle(object_id: int, payload: InspectionCreate, user: User = Depen
 
 @router.put("/bottles/{object_id}/status", response_model=BottleOut)
 def update_bottle_status(object_id: int, payload: BottleStatusUpdate, user: User = Depends(require_any("inspection:create", "bottle_lifecycle:update")), db: Session = Depends(get_db)):
+    spec_id = db.scalar(select(Bottle.spec_id).where(Bottle.id == object_id))
+    if spec_id is None:
+        raise not_found("钢瓶")
+    # Match outbound allocation's lock order: stock first, then bottle rows.
+    lock_bottle_stock(db, [spec_id])
     obj = db.scalar(select(Bottle).where(Bottle.id == object_id).with_for_update())
     if not obj:
         raise not_found("钢瓶")
     if obj.inspection_document_status == "INSPECTED":
         raise HTTPException(status_code=400, detail="该钢瓶已进入检验单，不能调整质量状态")
-    if obj.zone not in {"GOOD", "BAD"}:
-        raise HTTPException(status_code=400, detail="只有良品库和不良品库中的钢瓶可以调整状态")
+    if obj.zone not in {"GOOD", "BAD", "SCRAP"}:
+        raise HTTPException(status_code=400, detail="只有良品库、不良品库和报废库中的钢瓶可以调整状态")
+    if obj.zone == "SCRAP" and payload.zone != "GOOD":
+        raise HTTPException(status_code=400, detail="报废钢瓶只能转回良品库")
+    if obj.zone == "SCRAP" and payload.zone == "GOOD":
+        note_parts = [f"报废转良品：{obj.body_code}"]
+        if payload.note:
+            note_parts.append(payload.note)
+        db.add(BottleInventoryAdjustment(
+            business_date=china_today(),
+            source_id=obj.source_id,
+            spec_id=obj.spec_id,
+            zone="SCRAP",
+            scrap_stock_kind="INSPECTED",
+            quantity=-1,
+            note="；".join(note_parts),
+            created_by=user.id,
+        ))
     if payload.zone == "SCRAP":
         note_parts = [f"{('良品' if obj.zone == 'GOOD' else '不良品')}转报废：{obj.body_code}"]
         if payload.note:
             note_parts.append(payload.note)
         db.add(BottleInventoryAdjustment(
             business_date=china_today(),
-            source_id=obj.effective_coding_customer_id,
+            source_id=obj.source_id,
             spec_id=obj.spec_id,
             zone="SCRAP",
+            scrap_stock_kind="INSPECTED",
             quantity=1,
             note="；".join(note_parts),
             created_by=user.id,
@@ -4799,6 +5090,8 @@ def dashboard(
             "pending": max(total_pending - linked_inspected, 0),
             "temporary": sum(item["temporary"] for item in outbound_stock.values()),
             "scrap": sum(item["scrap"] for item in outbound_stock.values()),
+            "temporary_scrap": sum(item["temporary_scrap"] for item in outbound_stock.values()),
+            "inspected_scrap": sum(item["inspected_scrap"] for item in outbound_stock.values()),
             "good": sum(item["good"] for item in outbound_stock.values()),
             "bad": sum(item["bad"] for item in outbound_stock.values()),
         },

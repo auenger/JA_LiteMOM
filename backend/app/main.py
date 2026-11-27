@@ -226,6 +226,8 @@ def initialize_database():
             connection.execute(text("ALTER TABLE bottle_specs ADD COLUMN wall_thickness NUMERIC(18, 2) DEFAULT 0 NOT NULL"))
         if "is_archived" not in inspection_document_columns:
             connection.execute(text("ALTER TABLE inspection_documents ADD COLUMN is_archived BOOLEAN DEFAULT FALSE NOT NULL"))
+        if "generation_spec_ids" not in inspection_document_columns:
+            connection.execute(text("ALTER TABLE inspection_documents ADD COLUMN generation_spec_ids JSON"))
         if "generation_dates" not in inspection_document_columns:
             connection.execute(text("ALTER TABLE inspection_documents ADD COLUMN generation_dates JSON DEFAULT '[]' NOT NULL"))
         if "is_retry" not in inspection_document_columns:
@@ -264,6 +266,18 @@ def initialize_database():
             SET spec_id = (SELECT spec_id FROM bottles WHERE bottles.id = inspection_document_lines.bottle_id)
             WHERE spec_id IS NULL AND bottle_id IS NOT NULL
         """))
+        if "scrap_stock_kind" not in bottle_adjustment_columns:
+            # Legacy adjustments have no structured provenance. Keep them for audit;
+            # never silently turn quality-transfer logs into temporary scrap stock.
+            connection.execute(text("ALTER TABLE bottle_inventory_adjustments ADD COLUMN scrap_stock_kind VARCHAR(20) DEFAULT 'LEGACY' NOT NULL"))
+        if "inspected_scrap_quantity" not in bottle_outbound_line_columns:
+            connection.execute(text("ALTER TABLE bottle_outbound_lines ADD COLUMN inspected_scrap_quantity INTEGER DEFAULT 0 NOT NULL"))
+            connection.execute(text("""
+                UPDATE bottle_outbound_lines SET inspected_scrap_quantity = (
+                    SELECT COUNT(*) FROM bottle_outbound_allocations a
+                    WHERE a.line_id = bottle_outbound_lines.id AND a.origin_zone = 'SCRAP'
+                )
+            """))
         for name in ("good_quantity", "good_adjustment_quantity", "bad_quantity", "bad_adjustment_quantity", "temporary_quantity", "scrap_quantity"):
             if name not in bottle_outbound_line_columns:
                 connection.execute(text(f"ALTER TABLE bottle_outbound_lines ADD COLUMN {name} INTEGER DEFAULT 0 NOT NULL"))

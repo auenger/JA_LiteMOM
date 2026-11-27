@@ -19,7 +19,7 @@ try {
  })
  console.log('Opening login');await page.goto(origin+'/login');await page.evaluate(()=>localStorage.setItem('wms_token','return-ui-test'))
  await page.goto(origin+'/bottle-quality',{waitUntil:'networkidle2'});console.log('Opened quality')
- async function clickText(selector,text){for(const el of await page.$$(selector)){if((await el.evaluate(e=>e.textContent)).trim()===text){await el.click();return}}throw Error('Missing '+text)}
+ async function clickText(selector,text){for(const el of await page.$$(selector)){if((await el.evaluate(e=>e.textContent)).trim()===text){await el.evaluate(e=>e.scrollIntoView({block:'center'}));await el.click();return}}throw Error('Missing '+text)}
  console.log('Opening change');await clickText('button','转为不良品');await page.waitForSelector('.el-dialog',{visible:true})
  assert.ok((await page.$eval('.el-dialog',e=>e.innerText)).includes('是否退还客户'))
  await page.click('.el-dialog input[type=radio][value=true]')
@@ -30,6 +30,35 @@ try {
  await page.click('.inventory-filters .el-select');await clickText('.el-select-dropdown__item','退还客户：是');await new Promise(r=>setTimeout(r,600));assert.equal(filter,'true')
  await page.hover('.inventory-filters .el-select');await page.click('.inventory-filters .el-select__clear');await new Promise(r=>setTimeout(r,600));assert.equal(filter,null)
  await page.setViewport({width:390,height:844});await page.screenshot({path:'../artifacts/inspection-return-mobile.png',fullPage:true})
+ for (const width of [1440, 390]) {
+  row={...row,zone:'SCRAP',returned_to_customer:true}
+  await page.setViewport({width,height:1000})
+  await page.reload({waitUntil:'networkidle2'})
+  await clickText('.el-radio-button','报废库')
+  const actions=width===390?'.mobile-record-actions button':'.desktop-quality-table tbody button'
+  await page.waitForFunction(selector=>[...document.querySelectorAll(selector)].some(e=>e.textContent.trim()==='转回良品'),{},actions)
+  saved=undefined
+  await clickText(actions,'转回良品')
+  await page.waitForSelector('.el-dialog',{visible:true})
+  assert.ok((await page.$eval('.el-dialog',e=>e.innerText)).includes('报废库存减少 1'))
+  await clickText('.el-dialog button','取消')
+  await page.waitForSelector('.el-dialog',{hidden:true})
+  assert.equal(saved,undefined)
+  await clickText(actions,'转回良品')
+  await page.waitForSelector('.el-dialog',{visible:true})
+  await page.type('.el-dialog textarea','复核恢复')
+  await clickText('.el-dialog button','确认调整')
+  await page.waitForFunction(()=>document.body.innerText.includes('当前报废库没有记录')).catch(async error=>{
+   console.error('Restore UI state',width,saved,await page.$eval('.quality-page',e=>e.innerText));throw error
+  })
+  assert.equal(saved.zone,'GOOD');assert.equal(saved.note,'复核恢复');assert.equal(saved.returned_to_customer,false)
+  await page.waitForSelector('.el-dialog',{hidden:true})
+  await clickText('.el-radio-button','良品库')
+  await page.waitForFunction(()=>document.querySelector('.quality-record')?.textContent.includes('RETURN-TEST')).catch(async error=>{
+   console.error('GOOD list state',width,row,filter,errors,await page.$eval('.quality-page',e=>e.innerText));throw error
+  })
+ }
  assert.deepEqual(errors,[])
  console.log('Return flag UI verified: select/save, BAD column, filter/clear, mobile layout.')
+ console.log('Scrap restore verified on desktop/mobile: cancel, confirmation, note, refresh and GOOD list.')
 }finally{await browser.close()}

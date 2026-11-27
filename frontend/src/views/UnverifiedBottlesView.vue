@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { onMounted, reactive, ref, watch } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import api, { errorMessage } from '../api'
+import { codingYearMismatch } from '../codingValidation'
 import { has } from '../auth'
 import EmptyState from '../components/EmptyState.vue'
 import GameIcon from '../components/GameIcon.vue'
@@ -15,6 +16,7 @@ const loading = ref(false)
 const page = ref(1)
 const pageSize = ref(20)
 const total = ref(0)
+const suspectCount = ref(0)
 const dateRange = ref<[string, string] | null>(null)
 const documentNo = ref('')
 const bodyCode = ref('')
@@ -25,7 +27,6 @@ const retryResults = ref<any[]>([])
 const retryResultsDialog = ref(false)
 const exporting = ref(false)
 const appliedFilters = ref<{ document_no?: string; body_code?: string; date_from?: string; date_to?: string }>({})
-const editDialog = ref(false)
 const editingId = ref<number | null>(null)
 const savingEdit = ref(false)
 const deletingId = ref<number | null>(null)
@@ -39,6 +40,14 @@ watch(() => editForm.manufacture_date, (value) => {
   if (normalized !== value) editForm.manufacture_date = normalized
 })
 
+const editYearMismatch = computed(() => codingYearMismatch(editForm.body_code, editForm.manufacture_date))
+function warningCellClass({ row, column }: { row: any; column: { property?: string } }) {
+  if (column.property === 'body_code' && (row.body_code.trim().length !== 12 || codingYearMismatch(row.body_code, row.manufacture_date))) return 'suspect-warning-cell'
+  if (column.property === 'manufacture_date' && !row.manufacture_date) return 'suspect-warning-cell'
+  if (column.property === 'manufacturer' && !row.manufacturer?.trim()) return 'suspect-warning-cell'
+  return ''
+}
+
 async function load() {
   loading.value = true
   try {
@@ -49,7 +58,8 @@ async function load() {
     }
     const { data } = await api.get('/unverified-bottles', { params: { ...filters, page: page.value, page_size: pageSize.value } })
     appliedFilters.value = filters
-    rows.value = data.items; total.value = data.total
+    rows.value = data.items; total.value = data.total; suspectCount.value = data.suspect_count || 0
+    editingId.value = null
   } catch (err) { ElMessage.error(errorMessage(err)) } finally { loading.value = false }
 }
 function search() { page.value = 1; load() }
@@ -83,22 +93,23 @@ function openEdit(row: any) {
     manufacture_date: row.manufacture_date?.slice(0, 7).replace('-', '.') || '',
     manufacturer: row.manufacturer || '',
   })
-  editDialog.value = true
+
 }
 async function saveEdit() {
-  if (editingId.value === null) return
+  if (savingEdit.value || editingId.value === null) return
   if (!editForm.body_code.trim()) return ElMessage.warning('请填写瓶身编号')
   const inputMonth = editForm.manufacture_date.trim()
   if (inputMonth && !/^\d{4}\.\d{2}$/.test(inputMonth)) return ElMessage.warning('生产日期请填写完整年月，如 2022.09')
   if (inputMonth && (Number(inputMonth.slice(5)) < 1 || Number(inputMonth.slice(5)) > 12)) return ElMessage.warning('生产日期的月份应在 01 至 12 之间')
   const manufactureDate = !inputMonth ? null : inputMonth === originalManufactureDate.value?.slice(0, 7).replace('-', '.')
     ? originalManufactureDate.value : `${inputMonth.replace('.', '-')}-01`
+  if (codingYearMismatch(editForm.body_code, manufactureDate)) return ElMessage.error('瓶身编号第 4、5 位与生产年份后两位不一致，请核对后保存')
   savingEdit.value = true
   try {
     await api.put(`/unverified-bottles/${editingId.value}`, {
       body_code: editForm.body_code.trim(), manufacture_date: manufactureDate, manufacturer: editForm.manufacturer.trim(),
     })
-    editDialog.value = false
+    editingId.value = null
     await load()
     ElMessage.success(editingSpec.value?.bottle_id ? '已同步更新检验单、未验证池及关联的库存钢瓶' : '已同步更新归档检验单和未验证池，不涉及库存钢瓶')
   } catch (err) { ElMessage.error(errorMessage(err)) } finally { savingEdit.value = false }
@@ -152,20 +163,22 @@ onMounted(load)
     <section class="surface">
       <div class="surface-header pool-filters"><el-date-picker v-model="dateRange" type="daterange" value-format="YYYY-MM-DD" range-separator="至" start-placeholder="检验开始日期" end-placeholder="检验结束日期" clearable /><el-input v-model="documentNo" clearable placeholder="检验单号" @keyup.enter="search" /><el-input v-model="bodyCode" clearable placeholder="瓶身编号" @keyup.enter="search" /><el-button type="primary" @click="search"><GameIcon name="search" />查询</el-button><el-button @click="reset">重置</el-button></div>
       <div v-if="total > 0 && has('unverified_bottles:batch') && has('inspection_documents:create')" class="batch-toolbar"><span>当前筛选结果 {{ total }} 只，将按客户分别生成所选日期的重检单，同一客户合并。</span><div class="retry-actions"><label>重检日期</label><el-date-picker v-model="retryDate" type="date" value-format="YYYY-MM-DD" :clearable="false" :editable="false" :disabled="creatingRetry || loading" placeholder="选择重检日期" /><el-button type="warning" :loading="creatingRetry" :disabled="loading" @click="createRetryDocument">按客户生成重检单</el-button></div></div>
-      <el-table v-if="rows.length" v-loading="loading" :data="rows" stripe>
+      <div class="review-hint">当前筛选共 {{ total }} 只，其中 {{ suspectCount }} 只信息异常。非 12 位、生产年份不一致、厂家或生产日期缺失的字段标黄；其他异常在前，小于 10 位编号统一在最后。点击编辑可直接更正。</div>
+      <div v-if="editingId !== null" class="spec-summary"><strong>更正后会同步原检验单及关联库存钢瓶；以下规格信息供核对</strong><div><span>规格名称</span><b>{{ editingSpec?.spec_name || '未关联' }}</b></div><div><span>公称容积</span><b>{{ editingSpec?.volume != null ? `${Number(editingSpec.volume).toFixed(2)} L` : '-' }}</b></div><div><span>设计壁厚</span><b>{{ editingSpec?.wall_thickness != null ? `${Number(editingSpec.wall_thickness).toFixed(2)} mm` : '-' }}</b></div><div><span>检验价格</span><b>{{ editingSpec?.inspection_price != null ? `¥${Number(editingSpec.inspection_price).toFixed(2)}` : '-' }}</b></div></div>
+      <el-table v-if="rows.length" v-loading="loading" :data="rows" stripe :cell-class-name="warningCellClass">
         <el-table-column prop="document_no" label="检验单号" min-width="145"><template #default="{ row }"><el-button link type="primary" @click="openDocument(row)">{{ row.document_no }}</el-button></template></el-table-column>
         <el-table-column prop="inspection_date" label="检验日期" width="115" />
         <el-table-column prop="sequence" label="单据序号" width="95" align="right"><template #default="{ row }"><strong>{{ row.sequence }}</strong></template></el-table-column>
-        <el-table-column prop="body_code" label="瓶身编号" min-width="165"><template #default="{ row }"><strong class="numeric">{{ row.body_code }}</strong></template></el-table-column>
-        <el-table-column prop="manufacture_date" label="生产日期" width="115"><template #default="{ row }">{{ row.manufacture_date?.slice(0, 7) || '-' }}</template></el-table-column>
-        <el-table-column prop="manufacturer" label="生产厂家" min-width="160"><template #default="{ row }">{{ row.manufacturer || '-' }}</template></el-table-column>
+        <el-table-column prop="body_code" label="瓶身编号" min-width="245"><template #default="{ row }"><div v-if="editingId === row.id"><el-input v-model="editForm.body_code" maxlength="100" aria-label="更正瓶身编号" /><span v-if="editYearMismatch" class="edit-error">编号第 4、5 位与生产年份不一致</span></div><div v-else class="review-value"><strong class="numeric">{{ row.body_code }}</strong><el-tag v-if="row.body_code.trim().length !== 12" type="warning" size="small">非12位（{{ row.body_code.trim().length }}位）</el-tag><el-tag v-if="codingYearMismatch(row.body_code, row.manufacture_date)" type="danger" size="small">生产年份不一致</el-tag></div></template></el-table-column>
+        <el-table-column prop="manufacture_date" label="生产日期" width="190"><template #default="{ row }"><el-input v-if="editingId === row.id" v-model="editForm.manufacture_date" aria-label="更正生产日期" placeholder="如 2022.09" /><div v-else class="review-value"><span>{{ row.manufacture_date?.slice(0, 7) || '未填写' }}</span><el-tag v-if="!row.manufacture_date" type="warning" size="small">日期为空</el-tag></div></template></el-table-column>
+        <el-table-column prop="manufacturer" label="生产厂家" min-width="210"><template #default="{ row }"><el-input v-if="editingId === row.id" v-model="editForm.manufacturer" maxlength="160" aria-label="更正生产厂家" /><div v-else class="review-value"><span>{{ row.manufacturer || '未填写' }}</span><el-tag v-if="!row.manufacturer?.trim()" type="warning" size="small">厂家为空</el-tag></div></template></el-table-column>
         <el-table-column prop="spec_name" label="钢瓶规格" width="120"><template #default="{ row }">{{ row.spec_name || '-' }}</template></el-table-column>
         <el-table-column prop="volume" label="容积（L）" width="95" align="right"><template #default="{ row }">{{ Number(row.volume || 0).toFixed(2) }}</template></el-table-column>
         <el-table-column prop="customer_name" label="客户" min-width="150"><template #default="{ row }">{{ row.customer_name || '-' }}</template></el-table-column>
         <el-table-column prop="inspector_name" label="检验人员" width="110"><template #default="{ row }">{{ row.inspector_name || '-' }}</template></el-table-column>
         <el-table-column prop="error_message" label="上游驳回信息" min-width="260" show-overflow-tooltip />
         <el-table-column label="状态" width="120" fixed="right"><template #default><el-tag type="danger" size="small">未经系统验证</el-tag></template></el-table-column>
-        <el-table-column v-if="has('unverified_bottles:update') || has('unverified_bottles:delete')" label="操作" width="170" fixed="right"><template #default="{ row }"><el-button v-if="has('unverified_bottles:update')" link type="primary" @click="openEdit(row)">编辑</el-button><el-button v-if="has('unverified_bottles:delete')" link type="danger" :loading="deletingId === row.id" :disabled="deletingId !== null" @click="deleteBottle(row)">彻底删除</el-button></template></el-table-column>
+        <el-table-column v-if="has('unverified_bottles:update') || has('unverified_bottles:delete')" label="操作" width="220" fixed="right"><template #default="{ row }"><template v-if="editingId === row.id"><el-button link type="primary" :loading="savingEdit" @click="saveEdit">保存更正</el-button><el-button link :disabled="savingEdit" @click="editingId = null">取消</el-button></template><el-button v-else-if="has('unverified_bottles:update')" link type="primary" :disabled="editingId !== null || savingEdit" @click="openEdit(row)">编辑</el-button><el-button v-if="has('unverified_bottles:delete')" link type="danger" :loading="deletingId === row.id" :disabled="deletingId !== null || editingId !== null || savingEdit" @click="deleteBottle(row)">彻底删除</el-button></template></el-table-column>
       </el-table>
       <EmptyState v-else :title="loading ? '正在加载' : '未经系统验证瓶子池为空'" description="请在检验单详情中录入上游系统返回的错误信息。" />
       <TablePagination :page="page" :page-size="pageSize" :total="total" @change="pageChanged" />
@@ -181,20 +194,15 @@ onMounted(load)
       <template #footer><el-button @click="retryResultsDialog = false">关闭</el-button></template>
     </el-dialog>
 
-    <el-dialog v-model="editDialog" title="更正未验证钢瓶" width="620px" destroy-on-close>
-      <el-alert title="更正后会同步到原检验单及对应库存钢瓶；归档检验单只修改归档明细。规格参数来自共享规格档案，此处仅供核对。" type="info" :closable="false" />
-      <el-form class="edit-form" label-position="top">
-        <el-form-item label="瓶身编号"><el-input v-model="editForm.body_code" maxlength="100" /></el-form-item>
-        <el-form-item label="生产日期"><el-input v-model="editForm.manufacture_date" clearable autocomplete="off" placeholder="输入年月，如 2022.09" /></el-form-item>
-        <el-form-item label="生产厂家"><el-input v-model="editForm.manufacturer" maxlength="160" /></el-form-item>
-      </el-form>
-      <div class="spec-summary"><strong>关联钢瓶规格</strong><div><span>规格名称</span><b>{{ editingSpec?.spec_name || '未关联' }}</b></div><div><span>公称容积</span><b>{{ editingSpec?.volume != null ? `${Number(editingSpec.volume).toFixed(2)} L` : '-' }}</b></div><div><span>设计壁厚</span><b>{{ editingSpec?.wall_thickness != null ? `${Number(editingSpec.wall_thickness).toFixed(2)} mm` : '-' }}</b></div><div><span>检验价格</span><b>{{ editingSpec?.inspection_price != null ? `¥${Number(editingSpec.inspection_price).toFixed(2)}` : '-' }}</b></div></div>
-      <template #footer><el-button @click="editDialog = false">取消</el-button><el-button type="primary" :loading="savingEdit" @click="saveEdit">保存更正</el-button></template>
-    </el-dialog>
+
   </div>
 </template>
 
 <style scoped>
+.review-hint{padding:12px 18px;background:#fff8df;color:var(--ja-muted);font-size:12px}
+.review-value{display:flex;align-items:center;gap:7px;flex-wrap:wrap}
+.edit-error{font-size:12px;color:var(--ja-red)}
+:deep(.el-table td.suspect-warning-cell){background:#fff3cd!important}
 .pool-filters{display:grid;grid-template-columns:320px 180px 180px max-content max-content;justify-content:start;align-items:center;gap:10px}
 .pool-filters>*{min-width:0}
 .pool-filters :deep(.el-date-editor){width:100%;min-width:0}

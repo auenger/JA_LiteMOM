@@ -3,6 +3,7 @@ import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import api, { errorMessage } from '../api'
+import { codingYearMismatch } from '../codingValidation'
 import { auth, has } from '../auth'
 import type { BottleManufacturer, BottleSource, BottleSpec, QuickConfig } from '../types'
 import GameIcon from '../components/GameIcon.vue'
@@ -23,10 +24,17 @@ const dailySummary = ref<any>({ total: 0, items: [] })
 const recent = ref<any[]>([])
 const selectedSourceId = ref<number | null>(null)
 const form = reactive<any>({ spec_id: undefined, body_code: '', manufacture_date: '', note: '', manufacturer: '' })
-const bodyCodeTooLong = computed(() => form.body_code.trim().length > 13)
+const bodyCodeLength = computed(() => form.body_code.trim().length)
+const bodyCodeError = computed(() => {
+  if (bodyCodeLength.value === 11) return '编号为 11 位，疑似漏码，请核对后保存'
+  if (bodyCodeLength.value > 12) return '编号超过 12 位，请核对后保存'
+  if (codingYearMismatch(form.body_code, manufactureDatePayload())) return '瓶身编号第 4、5 位与生产年份后两位不一致，请核对后保存'
+  return ''
+})
+const bodyCodeShort = computed(() => bodyCodeLength.value > 0 && bodyCodeLength.value <= 10)
 const manufactureDateMissing = computed(() => manufactureDatePayload() === null)
 watch(() => form.body_code, (value) => {
-  const normalized = value.toUpperCase().replace(/\s+/g, '').replace(/[^0-9A-Z]/g, '')
+  const normalized = value.toUpperCase().replace(/\s+/g, '').replace(/[^0-9A-Z-]/g, '')
   if (normalized !== value) form.body_code = normalized
 })
 watch(() => form.body_code, (value) => {
@@ -91,6 +99,7 @@ function manufactureDatePayload() {
 }
 async function submit() {
   if (saving.value) return
+  if (bodyCodeError.value) return ElMessage.error(bodyCodeError.value)
   if (!ready.value) return ElMessage.warning('请选择供瓶单位、规格并填写瓶身编号')
   saving.value = true
   const code = form.body_code.trim()
@@ -120,11 +129,11 @@ onMounted(async () => { await load(); if (window.matchMedia('(min-width: 761px)'
     <section class="surface quick-form">
       <div class="quick-section" role="group" aria-label="选择供瓶单位"><div class="choice-grid"><button v-for="item in availableSources" :key="item.id" class="choice-button" :class="{ selected: selectedSourceId === item.id }" type="button" @click="changeSource(item.id)"><GameIcon name="adjustment" /><span :title="item.name">{{ item.name }}</span></button></div><div v-if="!availableSources.length" class="config-warning">请先在基础资料中启用供瓶单位。</div></div>
       <div class="quick-section quick-fields" role="group" aria-label="录入钢瓶信息"><el-form label-position="top" @submit.prevent="submit">
-        <el-form-item><div class="field-with-shortcuts"><div v-if="prefixes.length" class="shortcut-row"><button v-for="item in prefixes" :key="item.id" type="button" @click="insertPrefix(item.value)">{{ item.name }} · {{ item.value }}</button></div><el-input ref="bodyInput" v-model="form.body_code" size="large" clearable autocomplete="off" aria-label="瓶身编号" aria-required="true" placeholder="输入或扫描瓶身编号" @focus="selectBodyCodeOnFocus" @keyup.enter="submit"><template #prefix><GameIcon name="qr-code" /></template></el-input><div v-if="bodyCodeTooLong" class="code-length-warning"><el-tag type="warning" effect="light">编号超过 13 位，请核对；仍可正常保存</el-tag><span>当前 {{ form.body_code.trim().length }} 位</span></div></div></el-form-item>
+        <el-form-item><div class="field-with-shortcuts"><div v-if="prefixes.length" class="shortcut-row"><button v-for="item in prefixes" :key="item.id" type="button" @click="insertPrefix(item.value)">{{ item.name }} · {{ item.value }}</button></div><el-input ref="bodyInput" v-model="form.body_code" size="large" clearable autocomplete="off" aria-label="瓶身编号" aria-required="true" placeholder="输入或扫描瓶身编号" @focus="selectBodyCodeOnFocus" @keyup.enter="submit"><template #prefix><GameIcon name="qr-code" /></template></el-input><div v-if="bodyCodeError || bodyCodeShort" class="code-length-warning" :class="{ 'code-length-error': bodyCodeError }" role="alert"><el-tag :type="bodyCodeError ? 'danger' : 'warning'" effect="light">{{ bodyCodeError || (bodyCodeLength === 10 ? '编号为 10 位，请核对；仍可正常保存' : '编号少于 10 位，请核对；仍可正常保存') }}</el-tag><span>当前 {{ bodyCodeLength }} 位</span></div></div></el-form-item>
         <el-form-item><el-select v-model="form.manufacturer" filterable clearable aria-label="生产厂家" placeholder="生产厂家（扫描后自动匹配，可手动修改）" class="w-full"><el-option v-for="item in manufacturers" :key="item.id" :label="item.code_prefix ? `${item.name}（${item.code_prefix}）` : item.name" :value="item.name" /></el-select></el-form-item>
         <el-form-item><div class="field-with-shortcuts"><div v-if="datePresets.length" class="shortcut-row"><button v-for="item in datePresets" :key="item.id" type="button" @click="insertDate(item.value)">{{ item.value }}</button></div><el-input v-model="form.manufacture_date" size="large" clearable autocomplete="off" aria-label="生产日期" placeholder="请选择或输入生产日期，如 2022.09" /><div v-if="manufactureDateMissing" class="date-missing-warning"><el-tag type="warning" effect="light">请选择对应的生产日期</el-tag><span>未填写仍可保存，今日抄码核对会标黄提醒</span></div></div></el-form-item>
         <el-form-item v-if="notes.length"><div class="field-with-shortcuts"><div class="shortcut-row"><button v-for="item in notes" :key="item.id" type="button" @click="insertNote(item.value)">{{ item.name }}</button></div></div></el-form-item>
-        <button type="submit" class="quick-submit" :disabled="!ready || saving || !has('quick_entry:create')"><GameIcon :name="saving ? 'refresh' : 'save'" /><span>{{ saving ? '正在抄码' : '抄码并继续' }}</span></button>
+        <button type="submit" class="quick-submit" :disabled="!ready || !!bodyCodeError || saving || !has('quick_entry:create')"><GameIcon :name="saving ? 'refresh' : 'save'" /><span>{{ saving ? '正在抄码' : '抄码并继续' }}</span></button>
       </el-form></div>
       <div class="quick-section" role="group" aria-label="选择钢瓶规格"><div class="choice-label">瓶子规格</div><div class="choice-grid"><button v-for="item in availableSpecs" :key="item.id" class="choice-button" :class="{ selected: form.spec_id === item.id }" type="button" @click="form.spec_id = item.id"><GameIcon name="adjustment" /><span :title="item.name">{{ item.name }}</span></button></div><div v-if="!availableSpecs.length" class="config-warning">请先在基础资料中启用瓶子规格。</div></div>
     </section>
@@ -158,6 +167,7 @@ onMounted(async () => { await load(); if (window.matchMedia('(min-width: 761px)'
 .quick-fields :deep(.el-form-item.is-error){margin-bottom:26px}
 .field-with-shortcuts{width:100%}
 .code-length-warning{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:6px;color:var(--ja-warning);font-size:12px}
+.code-length-error{color:var(--ja-red)}
 .date-missing-warning{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:6px;color:var(--ja-warning);font-size:12px}
 .shortcut-row{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:6px}
 .shortcut-row button{min-height:36px;padding:2px 6px;color:var(--ja-red);background:var(--ja-red-soft);border:1px solid #f4b8bd;border-radius:8px}

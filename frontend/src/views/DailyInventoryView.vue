@@ -5,6 +5,8 @@ import api, { errorMessage } from '../api'
 import { has } from '../auth'
 import PageHeader from '../components/PageHeader.vue'
 import InventoryImageCopy from '../components/InventoryImageCopy.vue'
+import InventoryBalanceFormula from '../components/InventoryBalanceFormula.vue'
+import { inventoryFormulaText, type InventoryBalanceFormula as BalanceFormula } from '../inventoryFormula'
 
 type Metric =
   | 'INBOUND_PENDING' | 'INBOUND_TEMPORARY' | 'INBOUND_SCRAP'
@@ -12,6 +14,8 @@ type Metric =
   | 'BALANCE_PENDING' | 'BALANCE_TEMPORARY' | 'BALANCE_SCRAP' | 'BALANCE_BAD'
 interface MonthOption { key: string; label: string }
 interface InventoryRow {
+  formulas?: Record<string, BalanceFormula>
+  summary_formula?: BalanceFormula
   metric: Metric
   category: string
   category_label: string
@@ -24,6 +28,8 @@ interface InventoryRow {
   summary: number
 }
 interface InventoryTable {
+  formulas?: Record<string, BalanceFormula>
+  summary_formula?: BalanceFormula
   rows: InventoryRow[]
   totals: Record<string, number>
   summary: number
@@ -46,7 +52,7 @@ const sourceId = ref<number | null>(null)
 const loading = ref(false)
 const loadError = ref('')
 const report = ref<Report | null>(null)
-const editing = ref<{ metric: Metric; specId: number; month: string } | null>(null)
+const editing = ref<{ metric: Metric; specId: number; month: string; initialValue: number } | null>(null)
 const draftValue = ref(0)
 const savingKey = ref('')
 const logDrawer = ref(false)
@@ -59,7 +65,7 @@ const canUpdate = computed(() => has('daily_inventory:update'))
 const tableConfigs = computed(() => report.value ? [
   { key: 'inbound' as const, title: '入库', description: '按待检、暂存、报废分别汇总已生效入库单', summaryLabel: '区间入库' },
   { key: 'outbound' as const, title: '出库', description: '按待检验、暂存、报废、不良品分别汇总已生效出库单', summaryLabel: '区间出库' },
-  { key: 'balance' as const, title: '结余', description: '待检结余扣除已进入良品、不良品库的钢瓶，后续出库不重复扣减；不良品负数表示累计出库扣减', summaryLabel: '期末结余' },
+  { key: 'balance' as const, title: '结余', description: '历史单据账：按单据类别结转，不代表实时状态库存；负差额保留。', summaryLabel: '期末结余' },
 ] : [])
 
 const imageCards = computed(() => report.value ? tableConfigs.value.map(config => ({ title: config.title, summaryLabel: config.summaryLabel, ...report.value!.tables[config.key] })) : [])
@@ -97,7 +103,7 @@ async function beginEdit(metric: Metric, row: InventoryRow, month: string) {
     ElMessage.warning('筛选条件已变化，请先查询再修改')
     return
   }
-  editing.value = { metric, specId: row.spec_id, month }
+  editing.value = { metric, specId: row.spec_id, month, initialValue: row.values[month] }
   draftValue.value = row.values[month]
   await nextTick()
   const input = document.querySelector<HTMLInputElement>(`[data-edit-key="${cellKey(metric, row.spec_id, month)}"] input`)
@@ -112,6 +118,8 @@ function cancelEdit() {
 async function saveEdit() {
   const target = editing.value
   if (!target || report.value?.source_id === null || !report.value) return
+  if (draftValue.value === target.initialValue) { editing.value = null; return }
+  if (Number(draftValue.value) < 0) { editing.value = null; ElMessage.warning('人工盘点值不能小于 0；未修改的负结余保持原值。'); return }
   const value = Math.max(0, Math.trunc(Number(draftValue.value) || 0))
   const key = cellKey(target.metric, target.specId, target.month)
   editing.value = null
@@ -212,14 +220,17 @@ onMounted(() => loadReport())
       </label>
       <el-button type="primary" :loading="loading" @click="loadReport()">查询</el-button>
       <div class="filter-note">
-        <template v-if="sourceId === null">最多查询连续 31 天；全部公司为汇总视图，选择具体公司后可修改盘点值。</template>
-        <template v-else-if="canUpdate">最多查询连续 31 天；点击数值修改，保存后自动重算后续结余。</template>
+        <template v-if="sourceId === null">全部公司为汇总视图，选择具体公司后可修改盘点值。</template>
+        <template v-else-if="canUpdate">点击数值修改，保存后自动重算后续结余。</template>
         <template v-else>当前账号只有查看权限。</template>
       </div>
     </section>
 
+    <el-alert title="查询时间范围不设上限；时间范围过长可能造成服务卡顿，请按需选择查询区间。" type="warning" :closable="false" show-icon />
+
     <el-alert v-if="loadError" class="load-error" :title="loadError" type="error" :closable="false" show-icon />
 
+    <InventoryBalanceFormula v-if="report && !loadError" :formula="report.tables.balance.summary_formula" />
     <div v-loading="loading" class="inventory-content">
       <template v-if="report">
         <section v-for="config in tableConfigs" :key="config.key" class="surface inventory-section">
@@ -259,14 +270,14 @@ onMounted(() => loadReport())
                       modified: isModified(row, month.key),
                       saving: savingKey === cellKey(row.metric, row.spec_id, month.key),
                     }"
-                    :title="isModified(row, month.key) ? '该数值有人工盘点修改记录' : (report.editable && canUpdate ? '点击修改' : '')"
+                    :title="[inventoryFormulaText(row.formulas?.[month.key]), isModified(row, month.key) ? '该数值有人工盘点修改记录' : (report.editable && canUpdate ? '点击修改' : '')].filter(Boolean).join('；')"
                     @click="beginEdit(row.metric, row, month.key)"
                   >
                     <el-input-number
                       v-if="isEditing(row.metric, row.spec_id, month.key)"
                       v-model="draftValue"
                       :data-edit-key="cellKey(row.metric, row.spec_id, month.key)"
-                      :min="0"
+                      :min="Math.min(0, row.values[month.key])"
                       :precision="0"
                       :controls="false"
                       size="small"
@@ -277,15 +288,15 @@ onMounted(() => loadReport())
                     />
                     <span v-else>{{ row.values[month.key] }}</span>
                   </td>
-                  <td class="sticky-right summary-cell">{{ row.summary }}</td>
+                  <td class="sticky-right summary-cell" :title="inventoryFormulaText(row.summary_formula)">{{ row.summary }}</td>
                 </tr>
               </tbody>
               <tfoot>
                 <tr>
                   <th class="sticky-category">合计</th>
                   <th class="sticky-spec">全部状态</th>
-                  <td v-for="month in report.months" :key="month.key">{{ report.tables[config.key].totals[month.key] }}</td>
-                  <td class="sticky-right summary-cell">{{ report.tables[config.key].summary }}</td>
+                  <td v-for="month in report.months" :key="month.key" :title="inventoryFormulaText(report.tables[config.key].formulas?.[month.key])">{{ report.tables[config.key].totals[month.key] }}</td>
+                  <td class="sticky-right summary-cell" :title="inventoryFormulaText(report.tables[config.key].summary_formula)">{{ report.tables[config.key].summary }}</td>
                 </tr>
               </tfoot>
             </table>

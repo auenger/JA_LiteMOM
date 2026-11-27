@@ -17,6 +17,10 @@
     "test:unverified-filters": "node tests/unverified-filters.mjs",
     "test:inventory-copy": "node tests/inventory-copy.mjs",
     "test:inspection-return": "node tests/inspection-return.mjs",
+    "test:quality-copy": "node tests/quality-copy.mjs",
+    "test:inventory-formula": "node tests/inventory-formula.mjs",
+    "test:good-stocktaking": "node tests/good-stocktaking.mjs",
+    "test:current-stock": "node tests/current-stock.mjs",
     "test:receipt-word": "node tests/receipt-word.mjs",
     "test:inspection-generation": "node tests/inspection-generation.mjs",
     "test:inspection-split": "node tests/inspection-split.mjs"
@@ -25,10 +29,12 @@
     "axios": "^1.7.9",
     "docx": "9.5.1",
     "element-plus": "^2.9.1",
+    "three": "^0.186.1",
     "vue": "^3.5.13",
     "vue-router": "^4.5.0"
   },
   "devDependencies": {
+    "@types/three": "^0.186.0",
     "@vitejs/plugin-vue": "^5.2.1",
     "puppeteer-core": "^24.16.0",
     "typescript": "~5.7.2",

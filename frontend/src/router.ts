@@ -16,6 +16,7 @@ const InspectionView = () => import('./views/InspectionView.vue')
 const InspectionDocumentsView = () => import('./views/InspectionDocumentsView.vue')
 const InspectionWordCodesView = () => import('./views/InspectionWordCodesView.vue')
 const UnverifiedBottlesView = () => import('./views/UnverifiedBottlesView.vue')
+const GoodStocktakingView = () => import('./views/GoodStocktakingView.vue')
 const BottleZonesView = () => import('./views/BottleZonesView.vue')
 const QuickEntryView = () => import('./views/QuickEntryView.vue')
 const QuickInboundView = () => import('./views/QuickInboundView.vue')
@@ -48,6 +49,7 @@ const router = createRouter({
       children: [
         { path: '', redirect: '/dashboard' },
         { path: 'dashboard', component: DashboardView, meta: { permission: 'dashboard:view', title: '工作台' } },
+        { path: 'factory-twin-settings', component: () => import('./views/FactoryTwinSettingsView.vue'), meta: { permission: 'factory_twin:configure', title: '数字孪生配置' } },
         { path: 'menu-settings', component: MenuSettingsView, meta: { superadmin: true, title: '菜单设置' } },
         { path: 'material-daily-logs', component: MaterialDailyLogsView, meta: { permission: 'material_daily_logs:view', title: '出入库日志' } },
         { path: 'material-daily', component: MaterialDailyView, meta: { permission: 'material_daily:view', title: '原材料出入库管理' } },
@@ -78,6 +80,7 @@ const router = createRouter({
         { path: 'bottle-quality', component: InspectionView, meta: { permission: 'inspection:view', title: '质量分类库' } },
         { path: 'bottle-outbounds', redirect: '/bottle-inbounds?tab=outbound' },
         { path: 'bottle-zones', component: BottleZonesView, meta: { permission: 'bottle_zones:view', title: '钢瓶库存' } },
+        { path: 'good-stocktaking', component: GoodStocktakingView, meta: { permission: 'bottle_zones:view', title: '良品库盘点' } },
         { path: 'monthly-inventory', component: MonthlyInventoryView, meta: { permission: 'monthly_inventory:view', title: '月度盘点' } },
         { path: 'daily-inventory', component: DailyInventoryView, meta: { permission: 'daily_inventory:view', title: '日度盘点' } },
         { path: 'users', component: UsersView, meta: { permission: 'users:view', title: '人员与权限' } },
@@ -111,7 +114,7 @@ router.beforeEach(async (to) => {
   const canAccess = to.meta.permissionAny ? to.meta.permissionAny.some((permission) => has(permission)) : has(to.meta.permission)
   if (!canAccess) {
     const fallbacks = [
-      ['/material-daily', 'material_daily:view'], ['/dashboard', 'dashboard:view'], ['/materials', 'materials:view'], ['/purchase-orders', 'purchase_orders:view'], ['/material-inbounds', 'material_inbound:view'], ['/material-outbounds', 'material_outbound:view'], ['/material-returns', 'material_return:view'], ['/material-daily-logs', 'material_daily_logs:view'],
+      ['/factory-twin-settings', 'factory_twin:configure'], ['/material-daily', 'material_daily:view'], ['/dashboard', 'dashboard:view'], ['/materials', 'materials:view'], ['/purchase-orders', 'purchase_orders:view'], ['/material-inbounds', 'material_inbound:view'], ['/material-outbounds', 'material_outbound:view'], ['/material-returns', 'material_return:view'], ['/material-daily-logs', 'material_daily_logs:view'],
       ['/bottle-inbounds', 'bottle_inbound:view'], ['/bottle-inbounds?tab=outbound', 'bottle_outbound:view'], ['/coding', 'coding:view'], ['/bottle-quality', 'inspection:view'],
       ['/quick-inbound', 'quick_inbound:view'], ['/quick-outbound', 'quick_outbound:view'], ['/quick-coding', 'quick_entry:view'], ['/coding-pool', 'coding_pool:view'],
       ['/inspection-documents', 'inspection_documents:view'],

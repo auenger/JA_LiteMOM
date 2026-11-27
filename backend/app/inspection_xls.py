@@ -53,7 +53,7 @@ def split_inspection_lines_by_age(
     """Return older-than-four-years first, then within-four-years, comparing months only."""
     selected_date = inspection_date or document.inspection_date
     boundary_month = (selected_date.year - 4) * 12 + selected_date.month
-    lines = [line for line in document.lines if not line.is_unverified]
+    lines = [line for line in document.lines if not line.is_unverified and line.inspection_result == "GOOD"]
     lines.sort(key=lambda line: (-(line.manufacture_date or date.min).toordinal(), line.sequence))
     older = [line for line in lines if not line.manufacture_date or line.manufacture_date.year * 12 + line.manufacture_date.month < boundary_month]
     within = [line for line in lines if line.manufacture_date and line.manufacture_date.year * 12 + line.manufacture_date.month >= boundary_month]
@@ -85,7 +85,7 @@ def render_inspection_xls(document: InspectionDocument, kind: str, export_date: 
 
     lines = _ordered_lines(document)
     if kind == "verified":
-        lines = [line for line in lines if not line.is_unverified]
+        lines = [line for line in lines if not line.is_unverified and line.inspection_result == "GOOD"]
     elif kind == "unverified":
         lines = [line for line in lines if line.is_unverified]
     sheet = workbook.add_sheet("检验气瓶列表")

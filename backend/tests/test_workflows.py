@@ -308,14 +308,14 @@ def test_first_phase_workflows():
         assert [item["name"] for item in inspector_options] == ["入库管理员"]
         assert inspector_options[0]["is_active"] is True
         assert all(not item["is_superadmin"] for item in inspector_options)
-        for unusual_length_code in ("12345678901", "1234567890123"):
+        for unusual_length_code in ("123456789", "12345678"):
             unusual_entry = request(client, "POST", "/api/quick-entry", token, json={
                 "source_id": source_id, "spec_id": spec_id, "body_code": unusual_length_code,
             })
             assert unusual_entry.status_code == 201
             assert request(client, "DELETE", f"/api/bottles/{unusual_entry.json()['id']}/coding", token).status_code == 204
         quick = request(client, "POST", "/api/quick-entry", token, json={
-            "inbound_id": inbound_id, "source_id": source_id, "spec_id": spec_id, "body_code": "QUICK-2026-0001",
+            "inbound_id": inbound_id, "source_id": source_id, "spec_id": spec_id, "body_code": "QK0216000001",
             "manufacture_date": "2021-08-15", "note": "移动端连续录入", "manufacturer": "济南钢瓶厂",
         })
         assert quick.status_code == 201
@@ -326,19 +326,21 @@ def test_first_phase_workflows():
         assert quick.json()["process_status"] == "INSPECTED"
         assert quick.json()["coding_sequence"] == 3
         suspect_candidate = request(client, "POST", "/api/quick-entry", token, json={
-            "source_id": source_id, "spec_id": spec_id, "body_code": "SUSPECT-TOO-LONG-001",
+            "source_id": source_id, "spec_id": spec_id, "body_code": "SUSPECT01",
         })
         assert suspect_candidate.status_code == 201
         suspects = request(client, "GET", "/api/coding/today-bottles", token)
         assert suspects.status_code == 200
         assert suspect_candidate.json()["id"] in {item["id"] for item in suspects.json()}
         suspect_flags = [
-            len(item["body_code"].strip()) > 13
+            len(item["body_code"].strip()) != 12
             or not (item["manufacturer"] or "").strip()
             or item["manufacture_date"] is None
             for item in suspects.json()
         ]
-        assert suspect_flags == sorted(suspect_flags, reverse=True)
+        sort_groups = [2 if len(item['body_code'].strip()) < 10 else (0 if suspect_flags[index] else 1)
+                       for index, item in enumerate(suspects.json())]
+        assert sort_groups == sorted(sort_groups)
         review_items = []
         for review_page in range(1, len(suspects.json()) + 1):
             review = request(client, "GET", "/api/coding/review-bottles", token, params={"page": review_page, "page_size": 1})
@@ -349,7 +351,7 @@ def test_first_phase_workflows():
         assert [item["id"] for item in review_items] == [item["id"] for item in suspects.json()]
         review_date = suspect_candidate.json()["coding_date"]
         filtered_review = request(client, "GET", "/api/coding/review-bottles", token, params={
-            "date_from": review_date, "date_to": review_date, "body_code": "  suspect-too-long  ",
+            "date_from": review_date, "date_to": review_date, "body_code": "  suspect01  ",
         }).json()
         assert filtered_review["total"] == filtered_review["suspect_count"] == 1
         assert filtered_review["items"][0]["id"] == suspect_candidate.json()["id"]
@@ -376,19 +378,19 @@ def test_first_phase_workflows():
         })
         assert other_source.status_code == 201
         assert request(client, "POST", "/api/quick-entry", token, json={
-            "inbound_id": inbound_id, "source_id": other_source.json()["id"], "spec_id": spec_id, "body_code": "OTHER-SOURCE-BATCH",
+            "inbound_id": inbound_id, "source_id": other_source.json()["id"], "spec_id": spec_id, "body_code": "OTHER0000001",
         }).json()["detail"] == "所选入库单与供瓶单位不一致"
         assert request(client, "POST", "/api/quick-entry", token, json={
             "source_id": 99999, "spec_id": spec_id, "body_code": "OTHER-SOURCE-POOL",
         }).status_code == 400
         assert request(client, "GET", "/api/bottle-inbounds", token).json()["total"] == inbound_count
         duplicate = request(client, "POST", "/api/quick-entry", token, json={
-            "spec_id": spec_id, "body_code": "QUICK-2026-0001", "manufacture_date": "2021-08-15",
+            "spec_id": spec_id, "body_code": "QK0216000001", "manufacture_date": "2021-08-15",
         })
         assert duplicate.status_code == 409
 
         without_manufacture_date = request(client, "POST", "/api/quick-entry", token, json={
-            "spec_id": spec_id, "body_code": "QUICK-2026-0002", "note": "生产日期后补",
+            "spec_id": spec_id, "body_code": "QK2026000002", "note": "生产日期后补",
         })
         assert without_manufacture_date.status_code == 201
         assert without_manufacture_date.json()["manufacture_date"] is None
@@ -398,7 +400,7 @@ def test_first_phase_workflows():
         assert restored_pool.status_code == 200
         assert restored_pool.json()["total_remaining"] == 1
         without_manufacture_date = request(client, "POST", "/api/quick-entry", token, json={
-            "spec_id": spec_id, "body_code": "QUICK-2026-0002", "note": "纠错后重新录入",
+            "spec_id": spec_id, "body_code": "QK2026000002", "note": "纠错后重新录入",
         })
         assert without_manufacture_date.status_code == 201
         assert without_manufacture_date.json()["coding_sequence"] == 4
@@ -419,9 +421,9 @@ def test_first_phase_workflows():
         shanghai_today = (datetime.utcnow() + timedelta(hours=8)).date().isoformat()
         good_bottles = request(client, "GET", "/api/coding/good-bottles", token, params={"date": shanghai_today})
         assert good_bottles.status_code == 200
-        quick_export = next(row for row in good_bottles.json() if row["body_code"] == "QUICK-2026-0001")
+        quick_export = next(row for row in good_bottles.json() if row["body_code"] == "QK0216000001")
         assert quick_export["manufacturer"] == "济南钢瓶厂"
-        plain_export = next(row for row in good_bottles.json() if row["body_code"] == "QUICK-2026-0002")
+        plain_export = next(row for row in good_bottles.json() if row["body_code"] == "QK2026000002")
         assert plain_export["manufacturer"] is None
 
         marked_bad = request(client, "POST", f"/api/bottles/{quick.json()['id']}/inspection", token, json={"result": "BAD", "note": "复判不良"})
@@ -441,6 +443,31 @@ def test_first_phase_workflows():
         assert zones_after_scrap["zones"]["scrap"] == 2
         assert zones_after_scrap["adjustments"][0]["zone"] == "SCRAP"
         assert zones_after_scrap["adjustments"][0]["quantity"] == 1
+        assert request(client, "PUT", f"/api/bottles/{quick.json()['id']}/status", token, json={"zone": "BAD"}).status_code == 400
+        depletion = request(client, "POST", "/api/bottle-inventory-adjustments", token, json={
+            "source_id": source_id, "business_date": shanghai_today, "source_id": source_id, "spec_id": spec_id,
+            "zone": "SCRAP", "quantity": -2, "note": "测试报废库存不足",
+        })
+        # Quantity adjustments cannot consume the inspected bottle's stock.
+        assert depletion.status_code == 400, depletion.text
+        restored_from_scrap = request(client, "PUT", f"/api/bottles/{quick.json()['id']}/status", token, json={"zone": "GOOD", "note": "复核后恢复使用"})
+        assert restored_from_scrap.status_code == 200, restored_from_scrap.text
+        assert restored_from_scrap.json()["zone"] == "GOOD"
+        assert restored_from_scrap.json()["inspection_result"] == "GOOD"
+        assert restored_from_scrap.json()["returned_to_customer"] is None
+        restored_good = request(client, "GET", "/api/coding/good-bottles", token, params={"date": shanghai_today}).json()
+        assert quick.json()["body_code"] in [item["body_code"] for item in restored_good]
+        zones_after_restore = request(client, "GET", "/api/bottle-zones", token).json()
+        assert zones_after_restore["zones"]["scrap"] == zones_after_scrap["zones"]["scrap"] - 1
+        assert zones_after_restore["zones"]["good"] == zones_after_scrap["zones"]["good"] + 1
+        assert zones_after_restore["adjustments"][0]["zone"] == "SCRAP"
+        assert zones_after_restore["adjustments"][0]["quantity"] == -1
+        assert "报废转良品" in zones_after_restore["adjustments"][0]["note"]
+        assert request(client, "PUT", f"/api/bottles/{quick.json()['id']}/status", token, json={"zone": "GOOD"}).status_code == 200
+        repeated_restore = request(client, "GET", "/api/bottle-zones", token).json()
+        assert repeated_restore["zones"] == zones_after_restore["zones"]
+        assert len(repeated_restore["adjustments"]) == len(zones_after_restore["adjustments"])
+        assert request(client, "PUT", f"/api/bottles/{quick.json()['id']}/status", token, json={"zone": "SCRAP", "note": "保持后续测试数据"}).status_code == 200
 
         inspection_document = request(client, "POST", "/api/inspection-documents", token, json={"inspection_date": shanghai_today})
         assert inspection_document.status_code == 201
@@ -450,7 +477,7 @@ def test_first_phase_workflows():
         assert [line["sequence"] for line in inspection_document_data["lines"]] == [1, 2]
         assert inspection_document_data["lines"][0]["manufacture_date"] == "2020-06-01"
         assert inspection_document_data["lines"][1]["manufacture_date"] is None
-        assert "QUICK-2026-0002" in [line["body_code"] for line in inspection_document_data["lines"]]
+        assert "QK2026000002" in [line["body_code"] for line in inspection_document_data["lines"]]
         coded_times = {item["body_code"]: item["coded_at"] for item in request(client, "GET", "/api/bottles", token).json()["items"]}
         assert all(line["inbound_at"] == coded_times[line["body_code"]] for line in inspection_document_data["lines"])
         assert all(line["inbound_at"] != inbound_posted_at for line in inspection_document_data["lines"])
@@ -472,8 +499,8 @@ def test_first_phase_workflows():
         from docx import Document
         receipt = Document(io.BytesIO(receipt_word.content))
         assert receipt.paragraphs[0].text == "液化石油气钢瓶接收记录表"
-        assert receipt.tables[0].cell(0, 0).text == "检验单位名称：安丘送检单位"
-        assert receipt.tables[1].cell(1, 1).text == "锦安特种设备检测有限公司"
+        assert receipt.tables[0].cell(0, 0).text == "检验单位名称：锦安特种设备检测有限公司"
+        assert receipt.tables[1].cell(1, 1).text == "安丘送检单位"
         from docx.oxml.ns import qn
         assert receipt.tables[1]._tbl.tblPr.find(qn("w:tblW")).get(qn("w:w")) == receipt.tables[2]._tbl.tblPr.find(qn("w:tblW")).get(qn("w:w"))
         assert len(receipt.tables[2].rows) == 3
@@ -657,7 +684,7 @@ def test_first_phase_workflows():
         unverified_pool = request(client, "GET", "/api/unverified-bottles", token)
         assert unverified_pool.status_code == 200
         assert unverified_pool.json()["total"] == 2
-        assert [item["sequence"] for item in unverified_pool.json()["items"]] == [1, 2]
+        assert [item["sequence"] for item in unverified_pool.json()["items"]] == [2, 1]
         assert len(request(client, "GET", "/api/unverified-bottles?page_size=1", token).json()["items"]) == 1
         exported_pool = request(client, "GET", "/api/unverified-bottles/export-xls", token)
         assert exported_pool.status_code == 200
@@ -671,35 +698,35 @@ def test_first_phase_workflows():
             "检验单号", "检验日期", "单据序号", "瓶身编号", "生产日期", "生产厂家",
             "钢瓶规格", "容积（L）", "客户", "检验人员", "上游驳回信息", "状态",
         ]
-        assert [sheet.cell_value(row, 3) for row in (2, 3)] == [item["body_code"] for item in unverified_pool.json()["items"]]
-        assert [sheet.cell_value(row, 10) for row in (2, 3)] == [item["error_message"] for item in unverified_pool.json()["items"]]
+        assert [sheet.cell_value(row, 3) for row in (2, 3)] == [item["body_code"] for item in sorted(unverified_pool.json()["items"], key=lambda item: item["sequence"])]
+        assert [sheet.cell_value(row, 10) for row in (2, 3)] == [item["error_message"] for item in sorted(unverified_pool.json()["items"], key=lambda item: item["sequence"])]
         assert all(sheet.cell_value(row, 11) == "未经系统验证" for row in (2, 3))
         border = workbook.xf_list[sheet.cell(2, 3).xf_index].border
         assert (border.left_line_style, border.right_line_style, border.top_line_style, border.bottom_line_style) == (1, 1, 1, 1)
         assert unverified_pool.json()["items"][0]["document_no"] == inspection_document_data["document_no"]
         corrected_live = request(client, "PUT", f"/api/inspection-documents/{inspection_document_data['id']}/lines/{second_line_id}", token, json={
-            "body_code": "QUICK-2026-0002-CORRECTED", "manufacture_date": "2026-01-01", "manufacturer": "修正制造厂",
+            "body_code": "QK2026000002-CORRECTED", "manufacture_date": "2026-01-01", "manufacturer": "修正制造厂",
         })
         assert corrected_live.status_code == 200, corrected_live.text
         assert corrected_live.json()["lines"][0]["id"] == second_line_id
         assert corrected_live.json()["lines"][0]["sequence"] == 1
-        corrected_live_pool = request(client, "GET", "/api/unverified-bottles?body_code=QUICK-2026-0002-CORRECTED", token).json()["items"]
+        corrected_live_pool = request(client, "GET", "/api/unverified-bottles?body_code=QK2026000002-CORRECTED", token).json()["items"]
         assert len(corrected_live_pool) == 1 and corrected_live_pool[0]["sequence"] == 1
         original_bottle = next(item for item in request(client, "GET", "/api/bottles", token).json()["items"] if item["id"] == without_manufacture_date.json()["id"])
-        assert original_bottle["body_code"] == "QUICK-2026-0002-CORRECTED"
+        assert original_bottle["body_code"] == "QK2026000002-CORRECTED"
         assert original_bottle["manufacture_date"] == "2026-01-01"
         assert original_bottle["manufacturer"] == "修正制造厂"
         assert corrected_live_pool[0]["spec_name"] == "15kg"
         assert float(corrected_live_pool[0]["wall_thickness"]) == 2.45
         edited_from_pool = request(client, "PUT", f"/api/unverified-bottles/{corrected_live_pool[0]['id']}", token, json={
-            "body_code": "QUICK-2026-0002-POOL", "manufacture_date": "2026-02-01", "manufacturer": "池中更正厂家",
+            "body_code": "QK2026000002-POOL", "manufacture_date": "2026-02-01", "manufacturer": "池中更正厂家",
         })
         assert edited_from_pool.status_code == 200, edited_from_pool.text
-        assert edited_from_pool.json()["body_code"] == "QUICK-2026-0002-POOL"
+        assert edited_from_pool.json()["body_code"] == "QK2026000002-POOL"
         assert edited_from_pool.json()["sequence"] == 1
         pool_bottle = next(item for item in request(client, "GET", "/api/bottles", token).json()["items"] if item["id"] == without_manufacture_date.json()["id"])
         assert (pool_bottle["body_code"], pool_bottle["manufacture_date"], pool_bottle["manufacturer"]) == (
-            "QUICK-2026-0002-POOL", "2026-02-01", "池中更正厂家",
+            "QK2026000002-POOL", "2026-02-01", "池中更正厂家",
         )
         corrected_from_coding = request(client, "PUT", f"/api/bottles/{without_manufacture_date.json()['id']}/coding", token, json={
             "body_code": "QUICK-2026-DIRECT", "manufacture_date": "2026-03-01", "manufacturer": "抄码表更正厂家",
@@ -741,14 +768,15 @@ def test_first_phase_workflows():
         assert availability.status_code == 200
         assert availability.json()[str(spec_id)]["good"] >= 1
         assert availability.json()[str(spec_id)]["temporary"] == 3
-        assert availability.json()[str(spec_id)]["scrap"] == 2
+        assert availability.json()[str(spec_id)]["temporary_scrap"] == 1
+        assert availability.json()[str(spec_id)]["inspected_scrap"] == 1
         forbidden_adjustment = request(client, "POST", "/api/bottle-inventory-adjustments", inbound_operator_token, json={
             "business_date": "2026-09-10", "spec_id": spec_id, "zone": "GOOD", "quantity": 1,
         })
         assert forbidden_adjustment.status_code == 403
         bad_before = request(client, "GET", "/api/bottle-zones?zone=BAD", token).json()
         bad_supply = request(client, "POST", "/api/bottle-inventory-adjustments", token, json={
-            "business_date": "2026-09-10", "spec_id": spec_id, "zone": "BAD", "quantity": 3, "note": "不良品期初补录",
+            "source_id": source_id, "business_date": "2026-09-10", "spec_id": spec_id, "zone": "BAD", "quantity": 3, "note": "不良品期初补录",
         })
         assert bad_supply.status_code == 201
         assert bad_supply.json()["zone"] == "BAD"
@@ -759,23 +787,23 @@ def test_first_phase_workflows():
         assert next(row for row in bad_stock["stock_by_spec"] if row["spec_id"] == spec_id)["bad"] == next(row for row in bad_before["stock_by_spec"] if row["spec_id"] == spec_id)["bad"] + 3
         assert request(client, "GET", "/api/quick-outbound/availability", token).json()[str(spec_id)]["bad"] == 3
         bad_deduction = request(client, "POST", "/api/bottle-inventory-adjustments", token, json={
-            "business_date": "2026-09-10", "spec_id": spec_id, "zone": "BAD", "quantity": -2,
+            "source_id": source_id, "business_date": "2026-09-10", "spec_id": spec_id, "zone": "BAD", "quantity": -2,
         })
         assert bad_deduction.status_code == 201
         assert request(client, "GET", "/api/bottle-zones?zone=BAD", token).json()["manual_bad"] == 1
         assert request(client, "POST", "/api/bottle-inventory-adjustments", token, json={
-            "business_date": "2026-09-10", "spec_id": spec_id, "zone": "BAD", "quantity": -2,
+            "source_id": source_id, "business_date": "2026-09-10", "spec_id": spec_id, "zone": "BAD", "quantity": -2,
         }).status_code == 400
         assert request(client, "DELETE", f"/api/bottle-inventory-adjustments/{bad_supply.json()['id']}", token).status_code == 400
         assert request(client, "DELETE", f"/api/bottle-inventory-adjustments/{bad_deduction.json()['id']}", token).status_code == 204
         assert request(client, "DELETE", f"/api/bottle-inventory-adjustments/{bad_supply.json()['id']}", token).status_code == 204
         assert request(client, "GET", "/api/bottle-zones?zone=BAD", token).json()["zones"]["bad"] == bad_before["zones"]["bad"]
         assert request(client, "POST", "/api/bottle-inventory-adjustments", token, json={
-            "business_date": "2026-09-10", "spec_id": spec_id, "zone": "BAD", "quantity": -1,
+            "source_id": source_id, "business_date": "2026-09-10", "spec_id": spec_id, "zone": "BAD", "quantity": -1,
         }).status_code == 400
         for adjustment_zone, adjustment_quantity in (("GOOD", 2), ("TEMPORARY", 2), ("SCRAP", 1)):
             adjustment = request(client, "POST", "/api/bottle-inventory-adjustments", token, json={
-                "business_date": "2026-09-10", "spec_id": spec_id, "zone": adjustment_zone,
+                "source_id": source_id, "business_date": "2026-09-10", "spec_id": spec_id, "zone": adjustment_zone,
                 "quantity": adjustment_quantity, "note": "期初库存补录",
             })
             assert adjustment.status_code == 201
@@ -785,16 +813,17 @@ def test_first_phase_workflows():
         adjusted_availability = request(client, "GET", "/api/quick-outbound/availability", token).json()[str(spec_id)]
         assert adjusted_availability["good"] >= 3
         assert adjusted_availability["temporary"] == 5
-        assert adjusted_availability["scrap"] == 3
+        assert adjusted_availability["temporary_scrap"] == 2
+        assert adjusted_availability["inspected_scrap"] == 1
         deduction = request(client, "POST", "/api/bottle-inventory-adjustments", token, json={
-            "business_date": "2026-09-10", "spec_id": spec_id, "zone": "TEMPORARY",
+            "source_id": source_id, "business_date": "2026-09-10", "spec_id": spec_id, "zone": "TEMPORARY",
             "quantity": -1, "note": "盘点扣减",
         })
         assert deduction.status_code == 201
         assert deduction.json()["quantity"] == -1
         assert request(client, "GET", "/api/quick-outbound/availability", token).json()[str(spec_id)]["temporary"] == 4
         excessive_deduction = request(client, "POST", "/api/bottle-inventory-adjustments", token, json={
-            "business_date": "2026-09-10", "spec_id": spec_id, "zone": "TEMPORARY", "quantity": -99,
+            "source_id": source_id, "business_date": "2026-09-10", "spec_id": spec_id, "zone": "TEMPORARY", "quantity": -99,
         })
         assert excessive_deduction.status_code == 400
         assert request(client, "DELETE", f"/api/bottle-inventory-adjustments/{deduction.json()['id']}", inbound_operator_token).status_code == 403
@@ -876,7 +905,7 @@ def test_first_phase_workflows():
         assert restored_quantity_zones["scrap"] == 3
 
         bad_replenishment = request(client, "POST", "/api/bottle-inventory-adjustments", token, json={
-            "business_date": "2026-09-10", "spec_id": spec_id, "zone": "BAD", "quantity": 2,
+            "source_id": source_id, "business_date": "2026-09-10", "spec_id": spec_id, "zone": "BAD", "quantity": 2,
         })
         assert bad_replenishment.status_code == 201
         assert request(client, "GET", "/api/quick-outbound/availability", token).json()[str(spec_id)]["bad"] == 2
@@ -1728,7 +1757,7 @@ def test_quick_entry_can_code_selected_source_without_using_inbound_quantity():
             assert request(client, "POST", f"/api/bottle-inbounds/{inbound_id}/post", token).status_code == 200
             inbound_ids.append(inbound_id)
         coded = request(client, "POST", "/api/quick-entry", token, json={
-            "source_id": sources[1], "spec_id": spec_id, "body_code": "QUICK-SOURCE-B-0001",
+            "source_id": sources[1], "spec_id": spec_id, "body_code": "QUICKB000001",
         })
         assert coded.status_code == 201, coded.text
         assert (coded.json()["source_id"], coded.json()["inbound_id"]) == (sources[1], None)
@@ -1773,8 +1802,8 @@ def test_inspection_generation_splits_sources_and_restarts_each_document_sequenc
                 db.get(Bottle, created.json()["id"]).good_entry_date = inspection_date
                 db.commit()
 
-        code(source_ids[0], "SPLIT-SOURCE-A-0001", "2022-01-01")
-        code(source_ids[1], "SPLIT-SOURCE-B-0001", "2023-01-01")
+        code(source_ids[0], "SPL220000001", "2022-01-01")
+        code(source_ids[1], "SPL230000001", "2023-01-01")
         generated = request(client, "POST", "/api/inspection-documents/generate", token, json={
             "inspection_date": inspection_date.isoformat(),
         })
@@ -1785,10 +1814,10 @@ def test_inspection_generation_splits_sources_and_restarts_each_document_sequenc
         assert [item["customer_name"] for item in documents] == ["分单测试甲单位", "分单测试乙单位"]
         assert [[line["sequence"] for line in item["lines"]] for item in documents] == [[1], [1]]
         assert [[line["body_code"] for line in item["lines"]] for item in documents] == [
-            ["SPLIT-SOURCE-A-0001"], ["SPLIT-SOURCE-B-0001"],
+            ["SPL220000001"], ["SPL230000001"],
         ]
 
-        code(source_ids[0], "SPLIT-SOURCE-A-0002", "2024-01-01")
+        code(source_ids[0], "SPL240000002", "2024-01-01")
         regenerated = request(client, "POST", "/api/inspection-documents/generate", token, json={
             "inspection_date": inspection_date.isoformat(),
         })
@@ -1796,11 +1825,11 @@ def test_inspection_generation_splits_sources_and_restarts_each_document_sequenc
         assert [item["id"] for item in regenerated.json()] == [item["id"] for item in documents]
         assert [[line["sequence"] for line in item["lines"]] for item in regenerated.json()] == [[1, 2], [1]]
         assert [line["body_code"] for line in regenerated.json()[0]["lines"]] == [
-            "SPLIT-SOURCE-A-0002", "SPLIT-SOURCE-A-0001",
+            "SPL240000002", "SPL220000001",
         ]
         synced = request(client, "POST", f"/api/inspection-documents/{documents[1]['id']}/sync", token)
         assert synced.status_code == 200
-        assert [line["body_code"] for line in synced.json()["lines"]] == ["SPLIT-SOURCE-B-0001"]
+        assert [line["body_code"] for line in synced.json()["lines"]] == ["SPL230000001"]
 
 
 def test_monthly_inventory_keeps_each_stock_status_separate():
@@ -1934,8 +1963,17 @@ def test_daily_inventory_uses_business_dates_and_carries_over_month_end():
             "source_id": source["id"], "date_from": "2047-02-01", "date_to": "2047-02-01",
         }).json()
         assert logs["items"][0]["reason"] == "当日实盘"
+        extended = request(client, "GET", "/api/daily-inventory", token, params={
+            "date_from": "2047-01-01", "date_to": "2047-02-02", "source_id": source["id"],
+        })
+        assert extended.status_code == 200, extended.text
+        assert len(extended.json()["months"]) == 33
+        extended_balance = next(row for row in extended.json()["tables"]["balance"]["rows"]
+            if row["metric"] == "BALANCE_PENDING" and row["spec_id"] == spec["id"])
+        assert extended_balance["values"]["2047-02-02"] == 12
+        assert extended_balance["summary"] == 12
         assert request(client, "GET", "/api/daily-inventory", token, params={
-            "date_from": "2047-01-01", "date_to": "2047-02-02",
+            "date_from": "2047-02-02", "date_to": "2047-01-01",
         }).status_code == 400
 
 
@@ -2042,7 +2080,10 @@ def test_posted_inbound_can_be_voided_without_removing_coding_records():
         assert pending_row["values"]["2047-04"] == 0
 
 
-def test_history_records_can_be_edited_and_refresh_monthly_inventory():
+def test_history_records_can_be_edited_and_refresh_monthly_inventory(monkeypatch):
+    from backend.app import api as inventory_api, factory_twin
+    monkeypatch.setattr(inventory_api, "china_today", lambda: date(2048, 5, 18))
+    monkeypatch.setattr(factory_twin, "today", lambda: date(2048, 5, 18))
     with TestClient(app) as client:
         token = client.post("/api/auth/login", json={"username": "admin", "password": "Admin@123456"}).json()["access_token"]
         source = request(client, "POST", "/api/bottle-sources", token, json={
@@ -2097,9 +2138,16 @@ def test_history_records_can_be_edited_and_refresh_monthly_inventory():
                 "temporary_quantity": 2, "scrap_quantity": 1, "bad_quantity": 0,
             }],
         })
-        assert edited_outbound.status_code == 200, edited_outbound.text
-        assert edited_outbound.json()["status"] == "POSTED"
-        assert edited_outbound.json()["total_quantity"] == 4
+        assert edited_outbound.status_code == 400, edited_outbound.text
+        assert request(client, "POST", f"/api/bottle-outbounds/{outbound.json()['id']}/void", token).status_code == 200
+        replacement = request(client, "POST", "/api/bottle-outbounds", token, json={
+            "business_date": "2048-05-18", "source_id": source["id"], "handler": "修改后出库人",
+            "lines": [{"spec_id": spec["id"], "good_quantity": 1, "temporary_quantity": 2, "scrap_quantity": 1}],
+        })
+        assert replacement.status_code == 201, replacement.text
+        outbound = request(client, "POST", f"/api/bottle-outbounds/{replacement.json()['id']}/post", token)
+        assert outbound.status_code == 200, outbound.text
+        assert outbound.json()["total_quantity"] == 4
         bottle_zones = [
             request(client, "GET", "/api/bottles", token, params={"body_code": code}).json()["items"][0]["zone"]
             for code in bottle_codes
@@ -2158,7 +2206,7 @@ def test_quick_outbound_uses_anonymous_stock_then_oldest_inspected_bottle_and_li
         spec = request(client, "POST", "/api/bottle-specs", token, json={
             "name": "快速出库优先级测试规格", "inspection_price": 10, "is_active": True,
         }).json()
-        codes = ["PRIORITY-OLD-001", "PRIORITY-OLD-002", "PRIORITY-NODOC-003"]
+        codes = ["PRI20OLD0001", "PRI20OLD0002", "PRI20NONE003"]
         bottles = []
         for code in codes:
             response = request(client, "POST", "/api/quick-entry", token, json={
@@ -2192,7 +2240,7 @@ def test_quick_outbound_uses_anonymous_stock_then_oldest_inspected_bottle_and_li
         assert (stock["good"], stock["anonymous_good"], stock["verified_good"]) == (2, 0, 2)
         assert request(client, "POST", path, token, json={**payload, "lines": [{"spec_id": spec["id"], "good_quantity": 3}]}).status_code == 400
         adjustment = request(client, "POST", "/api/bottle-inventory-adjustments", token, json={
-            "business_date": "2026-09-24", "spec_id": spec["id"], "zone": "GOOD",
+            "business_date": "2026-09-24", "source_id": source["id"], "spec_id": spec["id"], "zone": "GOOD",
             "quantity": 1, "note": "未绑定瓶码库存",
         })
         assert adjustment.status_code == 201, adjustment.text
@@ -2279,7 +2327,7 @@ def test_lifecycle_restores_outbound_bottle_with_stock_then_oldest_verified_repl
                 good_entry_date=date(2025, 1, 1), coded_by=user.id, coded_at=datetime.utcnow(),
             ))
             db.add(BottleInventoryAdjustment(
-                business_date=date(2026, 3, 1), spec_id=spec["id"], zone="GOOD",
+                business_date=date(2026, 3, 1), source_id=source["id"], spec_id=spec["id"], zone="GOOD",
                 quantity=1, note="未绑定瓶码库存", created_by=user.id,
             ))
             db.commit()
@@ -2391,84 +2439,130 @@ def test_inspection_generation_merges_month_dates_by_customer_and_prevents_dupli
             'name': '多日合并规格', 'inspection_price': 10, 'volume': 35.5, 'is_active': True,
         }).json()['id']
 
-        def code(source_index, number, day, manufactured):
+        def code(source_index, number, day, manufactured, coding_customer=None):
             response = request(client, 'POST', '/api/quick-entry', token, json={
                 'source_id': source_ids[source_index], 'spec_id': spec_id,
-                'body_code': f'MERGE-DAYS-{number}', 'manufacture_date': manufactured,
+                'body_code': f'MERGE00{number}', 'manufacture_date': manufactured,
             })
             assert response.status_code == 201, response.text
             with SessionLocal() as db:
-                db.get(Bottle, response.json()['id']).good_entry_date = date.fromisoformat(day)
+                bottle = db.get(Bottle, response.json()['id'])
+                bottle.good_entry_date = date.fromisoformat(day)
+                bottle.coding_customer_id = coding_customer
                 db.commit()
             return response.json()['id']
 
         first_id = code(0, 1, '2055-02-01', '2022-01-01')
         second_id = code(0, 2, '2055-02-03', '2024-01-01')
-        code(1, 3, '2055-02-03', '2023-01-01')
+        third_id = code(1, 3, '2055-02-03', '2023-01-01')
         code(0, 4, '2055-02-05', '2023-01-01')
-        code(1, 5, '2055-02-07', '2023-01-01')
-        assert request(client, 'POST', '/api/inspection-documents/generate', token,
-                       json={'inspection_date': '2055-02-07'}).status_code == 201
+        # Original stock owner differs from the coding customer.
+        reassigned_id = code(0, 5, '2055-02-01', '2023-01-01', source_ids[1])
         path = '/api/inspection-documents/generation-dates?month=2055-02'
-        days = request(client, 'GET', path, token).json()
+        customer_path = lambda index: path + f'&customer_id={source_ids[index]}'
+        days = request(client, 'GET', customer_path(0), token).json()
         assert len(days) == 28
         assert days[0]['selectable'] and days[0]['quantity'] == 1
-        assert days[2]['quantity'] == 2 and days[2]['customer_count'] == 2
+        assert days[2]['quantity'] == 1 and days[2]['customer_count'] == 1
         assert not days[1]['selectable'] and not days[1]['generated']
-        assert days[6]['generated'] and not days[6]['selectable']
+        assert request(client, 'GET', customer_path(1), token).json()[0]['quantity'] == 1
         for payload in (
-            {},
-            {'inspection_dates': []},
-            {'inspection_dates': ['2055-02-01']},
-            {'inspection_dates': ['2055-02-01', '2055-03-01'], 'document_date': '2055-02-09'},
-            {'inspection_date': '2055-02-01', 'inspection_dates': ['2055-02-01'], 'document_date': '2055-02-09'},
+            {}, {'inspection_dates': []}, {'inspection_dates': ['2055-02-01']},
+            {'inspection_dates': ['2055-02-01'], 'document_date': '2055-02-09'},
+            {'customer_id': source_ids[0], 'inspection_dates': ['2055-02-01', '2055-03-01'], 'document_date': '2055-02-09'},
+            {'customer_id': source_ids[0], 'inspection_date': '2055-02-01', 'inspection_dates': ['2055-02-01'], 'document_date': '2055-02-09'},
+            {'customer_id': source_ids[0], 'inspection_date': '2055-02-01'},
             {'document_date': '2055-02-09'},
         ):
             assert request(client, 'POST', '/api/inspection-documents/generate', token, json=payload).status_code == 422
         assert request(client, 'GET', '/api/inspection-documents/generation-dates?month=2055-13', token).status_code == 422
-        # Conflict and empty-date validation must not partially generate the other dates.
+        assert request(client, 'GET', path + '&customer_id=999999', token).status_code == 400
+        # Empty dates reject the entire request, without consuming the available date.
         assert request(client, 'POST', '/api/inspection-documents/generate', token,
-                       json={'inspection_dates': ['2055-02-01', '2055-02-07'], 'document_date': '2055-02-09'}).status_code == 409
-        assert request(client, 'POST', '/api/inspection-documents/generate', token,
-                       json={'inspection_dates': ['2055-02-01', '2055-02-02'], 'document_date': '2055-02-09'}).status_code == 400
-        assert request(client, 'GET', path, token).json()[0]['selectable']
+                       json={'customer_id': source_ids[0], 'inspection_dates': ['2055-02-01', '2055-02-02'], 'document_date': '2055-02-09'}).status_code == 400
+        assert request(client, 'GET', customer_path(0), token).json()[0]['selectable']
         payload = {
+            'customer_id': source_ids[0],
             'inspection_dates': ['2055-02-05', '2055-02-01', '2055-02-03', '2055-02-01'],
             'document_date': '2055-02-09',
         }
+        viewer = request(client, 'POST', '/api/users', token, json={
+            'username': 'generation_viewer', 'name': '检验单只读员', 'password': 'Viewer@1234',
+            'permissions': ['inspection_documents:view'],
+        })
+        assert viewer.status_code == 201, viewer.text
+        viewer_token = client.post('/api/auth/login', json={'username': 'generation_viewer', 'password': 'Viewer@1234'}).json()['access_token']
+        assert request(client, 'GET', customer_path(0), viewer_token).status_code == 403
+        assert request(client, 'POST', '/api/inspection-documents/generate', viewer_token, json=payload).status_code == 403
+        with SessionLocal() as db:
+            stock_before = [(b.id, b.source_id, b.coding_customer_id, b.zone, b.inbound_id, b.outbound_id,
+                             b.inspection_price) for b in db.query(Bottle).order_by(Bottle.id)]
         merged = request(client, 'POST', '/api/inspection-documents/generate', token, json=payload)
         assert merged.status_code == 201, merged.text
         documents = merged.json()
-        assert len(documents) == 2
-        assert [item['source_id'] for item in documents] == source_ids
-        assert [item['total_quantity'] for item in documents] == [3, 1]
-        assert documents[0]['inspection_date'] == '2055-02-09'
-        assert all(item['document_no'].startswith('JY20550209') for item in documents)
-        assert documents[0]['source_dates'] == ['2055-02-01', '2055-02-03', '2055-02-05']
-        assert [line['body_code'] for line in documents[0]['lines']] == ['MERGE-DAYS-2', 'MERGE-DAYS-4', 'MERGE-DAYS-1']
-        assert [line['sequence'] for line in documents[0]['lines']] == [1, 2, 3]
-        assert documents[1]['lines'][0]['sequence'] == 1
-        assert request(client, 'GET', f"/api/inspection-documents/{documents[0]['id']}", token).json()['source_dates'] == documents[0]['source_dates']
-        assert request(client, 'POST', '/api/inspection-documents/generate', token, json=payload).status_code == 409
-        reopened = request(client, 'POST', '/api/inspection-documents/generate', token,
-                           json={'inspection_date': '2055-02-01'}).json()
-        assert [item['id'] for item in reopened] == [item['id'] for item in documents]
-        days = request(client, 'GET', path, token).json()
+        assert len(documents) == 1
+        original = documents[0]
+        assert original['source_id'] == source_ids[0] and original['total_quantity'] == 3
+        assert original['inspection_date'] == '2055-02-09'
+        assert original['document_no'].startswith('JY20550209')
+        assert original['source_dates'] == ['2055-02-01', '2055-02-03', '2055-02-05']
+        assert [line['body_code'] for line in original['lines']] == ['MERGE002', 'MERGE004', 'MERGE001']
+        assert [line['sequence'] for line in original['lines']] == [1, 2, 3]
+        assert request(client, 'POST', '/api/inspection-documents/generate', token, json=payload).status_code == 400
+        days = request(client, 'GET', customer_path(0), token).json()
         assert all(days[index]['generated'] and not days[index]['selectable'] for index in (0, 2, 4))
+        # The other customer can still select exactly the same source dates.
+        other_days = request(client, 'GET', customer_path(1), token).json()
+        assert other_days[0]['selectable'] and other_days[2]['selectable']
+        other_payload = {'customer_id': source_ids[1], 'inspection_dates': ['2055-02-01', '2055-02-03'], 'document_date': '2055-02-09'}
+        other_response = request(client, 'POST', '/api/inspection-documents/generate', token, json=other_payload)
+        assert other_response.status_code == 201, other_response.text
+        other = other_response.json()[0]
+        assert other['source_id'] == source_ids[1] and other['total_quantity'] == 2
+        assert {l['bottle_id'] for l in other['lines']} == {third_id, reassigned_id}
+        assert other['document_no'] != original['document_no']
+        assert [line['sequence'] for line in other['lines']] == [1, 2]
+        with SessionLocal() as db:
+            stock_after = [(b.id, b.source_id, b.coding_customer_id, b.zone, b.inbound_id, b.outbound_id,
+                            b.inspection_price) for b in db.query(Bottle).order_by(Bottle.id)]
+        assert stock_after == stock_before
+        # Same-day additions remain selectable and can be synced without duplicating old bottles.
         new_id = code(0, 6, '2055-02-01', '2025-01-01')
-        synced = request(client, 'POST', f"/api/inspection-documents/{documents[0]['id']}/sync", token)
+        day = request(client, 'GET', customer_path(0), token).json()[0]
+        assert day['generated'] and day['selectable'] and day['quantity'] == 1
+        synced = request(client, 'POST', f"/api/inspection-documents/{original['id']}/sync", token)
         assert synced.status_code == 200, synced.text
         assert synced.json()['total_quantity'] == 4
         assert synced.json()['lines'][0]['bottle_id'] == new_id
         assert {first_id, second_id}.issubset({line['bottle_id'] for line in synced.json()['lines']})
-        assert request(client, 'POST', f"/api/inspection-documents/{documents[0]['id']}/sync", token).json()['total_quantity'] == 4
-        # Dates become available again only after every customer's document has been voided.
-        for document in documents:
-            assert request(client, 'POST', f"/api/inspection-documents/{document['id']}/void", token).status_code == 200
-        assert request(client, 'GET', path, token).json()[0]['selectable']
+        assert request(client, 'POST', f"/api/inspection-documents/{original['id']}/sync", token).json()['total_quantity'] == 4
+        # Voiding only A releases A's dates, while B remains effective and untouched.
+        assert request(client, 'POST', f"/api/inspection-documents/{original['id']}/void", token).status_code == 200
+        assert request(client, 'GET', customer_path(0), token).json()[0]['selectable']
+        assert not request(client, 'GET', customer_path(1), token).json()[0]['selectable']
         regenerated = request(client, 'POST', '/api/inspection-documents/generate', token, json=payload)
         assert regenerated.status_code == 201, regenerated.text
-        assert not {item['document_no'] for item in documents}.intersection(item['document_no'] for item in regenerated.json())
+        assert regenerated.json()[0]['document_no'] not in {original['document_no'], other['document_no']}
+        assert regenerated.json()[0]['total_quantity'] == 4
+        assert request(client, 'GET', f"/api/inspection-documents/{other['id']}", token).json() == other
+        # A stale request cannot consume available bottles from another date partially.
+        code(0, 7, '2055-02-07', '2025-01-01')
+        stale = request(client, 'POST', '/api/inspection-documents/generate', token,
+                        json={**payload, 'inspection_dates': ['2055-02-01', '2055-02-07']})
+        assert stale.status_code == 400
+        assert request(client, 'GET', customer_path(0), token).json()[6]['quantity'] == 1
+        # A separate request can generate only the newly added bottles on an already used date.
+        latest_id = code(0, 8, '2055-02-01', '2025-01-01')
+        latest = request(client, 'POST', '/api/inspection-documents/generate', token,
+                         json={**payload, 'inspection_dates': ['2055-02-01']})
+        assert latest.status_code == 201, latest.text
+        assert [line['bottle_id'] for line in latest.json()[0]['lines']] == [latest_id]
+        assert request(client, 'POST', '/api/inspection-documents/generate', token,
+                       json={**payload, 'customer_id': 999999}).status_code == 400
+        request(client, 'PUT', f'/api/bottle-sources/{source_ids[0]}', token,
+                json={'name': '多日合并甲客户', 'is_active': False})
+        assert request(client, 'GET', customer_path(0), token).status_code == 400
+        assert request(client, 'POST', '/api/inspection-documents/generate', token, json=payload).status_code == 400
 
 
 def test_inspection_split_merges_customers_preserves_stock_and_keeps_empty_document_history():
@@ -2842,3 +2936,284 @@ def test_retry_customer_validation_is_atomic_and_retry_numbers_do_not_collide_wi
         assert len(response.json()) == 2
         assert len({item['document_no'] for item in response.json()}) == 2
         assert all(int(item['document_no'].rsplit('-R', 1)[1]) > 99 for item in response.json())
+
+
+@pytest.mark.parametrize("zone", ["BAD", "SCRAP"])
+def test_quality_source_filter_combines_dates_code_return_flag_and_pagination(zone):
+    from backend.app.database import SessionLocal
+    from backend.app.models import Bottle, BottleSource, BottleSpec, User
+    from backend.app.security import create_token
+
+    with TestClient(app) as client:
+        with SessionLocal() as db:
+            admin = db.query(User).filter_by(username="admin").one()
+            sources = [BottleSource(name=f"质量筛选{zone}供瓶单位{index}") for index in (1, 2)]
+            spec = BottleSpec(name=f"质量筛选{zone}规格")
+            viewer = User(username=f"quality-source-{zone}", name="质量查看员", password_hash=admin.password_hash,
+                          permissions=["inspection:view"], is_active=True, is_superadmin=False)
+            denied = User(username=f"quality-denied-{zone}", name="无权限用户", password_hash=admin.password_hash,
+                          permissions=[], is_active=True, is_superadmin=False)
+            db.add_all([*sources, spec, viewer, denied])
+            db.flush()
+            bottles = [Bottle(
+                body_code=f"QUALITY-{zone}-{index}", source_id=sources[source_index].id,
+                coding_customer_id=sources[1 - source_index].id, spec_id=spec.id, zone=zone,
+                coding_date=date(2040, 10, day), returned_to_customer=returned, coded_by=admin.id,
+            ) for index, source_index, day, returned in (
+                (1, 0, 9, True), (2, 0, 10, True), (3, 1, 9, True), (4, 0, 8, True), (5, 0, 9, False),
+            )]
+            db.add_all(bottles)
+            db.commit()
+            source_id = sources[0].id
+            expected_codes = [bottles[1].body_code, bottles[0].body_code]
+            viewer_token, denied_token = create_token(viewer.id), create_token(denied.id)
+
+        params = {"zone": zone, "source_id": source_id, "date_from": "2040-10-09", "date_to": "2040-10-10",
+                  "body_code": f"QUALITY-{zone}", "returned_to_customer": True, "page_size": 1}
+        first = request(client, "GET", "/api/bottles", viewer_token, params={**params, "page": 1})
+        assert first.status_code == 200
+        assert first.json()["total"] == 2
+        assert [bottle["body_code"] for bottle in first.json()["items"]] == expected_codes[:1]
+        assert first.json()["items"][0]["effective_coding_customer_id"] != source_id
+        second = request(client, "GET", "/api/bottles", viewer_token, params={**params, "page": 2}).json()
+        assert second["total"] == 2
+        assert [bottle["body_code"] for bottle in second["items"]] == expected_codes[1:]
+        all_records = request(client, "GET", "/api/bottles", viewer_token, params={**params, "page_size": 100}).json()
+        assert [bottle["body_code"] for bottle in all_records["items"]] == expected_codes
+        without_source = {key: value for key, value in params.items() if key != "source_id"}
+        assert request(client, "GET", "/api/bottles", viewer_token, params=without_source).json()["total"] == 3
+        assert request(client, "GET", "/api/bottles", denied_token, params=params).status_code == 403
+
+
+def test_quick_entry_code_length_and_review_legacy_warnings():
+    from backend.app.database import SessionLocal
+    from backend.app.models import Bottle
+
+    with TestClient(app) as client:
+        token = client.post('/api/auth/login', json={'username': 'admin', 'password': 'Admin@123456'}).json()['access_token']
+        source_id = request(client, 'POST', '/api/bottle-sources', token, json={
+            'name': '编号长度校验单位', 'is_active': True,
+        }).json()['id']
+        spec_id = request(client, 'POST', '/api/bottle-specs', token, json={
+            'name': '编号长度校验规格', 'inspection_price': 10, 'is_active': True,
+        }).json()['id']
+        payload = {'source_id': source_id, 'spec_id': spec_id, 'manufacturer': '长度测试厂家', 'manufacture_date': '2020-01-01'}
+        for length in (11, 13, 14, 30):
+            response = request(client, 'POST', '/api/quick-entry', token, json={**payload, 'body_code': '8' * length})
+            assert response.status_code == 400, response.text
+            assert '请核对后保存' in response.json()['detail']
+        rows = []
+        for length in (12, 10, 9, 1):
+            response = request(client, 'POST', '/api/quick-entry', token, json={**payload, 'body_code': '888200000001' if length == 12 else '8' * length})
+            assert response.status_code == 201, response.text
+            rows.append(response.json())
+        # 历史 10、11、13、14 位编号仍可查询，且与短码、13 位一起优先排序。
+        with SessionLocal() as db:
+            for length in (10, 11, 13, 14):
+                bottle = Bottle(body_code='7' * length, source_id=source_id, spec_id=spec_id,
+                                manufacturer='长度测试厂家', manufacture_date=date(2020, 1, 1),
+                                coding_date=date.fromisoformat(rows[0]['coding_date']), coding_sequence=100 + length,
+                                coded_by=rows[0]['coded_by'],
+                                zone='GOOD', process_status='INSPECTED', inspection_result='GOOD')
+                db.add(bottle)
+            db.commit()
+        reviewed = []
+        for page in range(1, 5):
+            response = request(client, 'GET', '/api/coding/review-bottles', token, params={
+                'coding_customer_id': source_id, 'page': page, 'page_size': 2,
+            })
+            assert response.status_code == 200, response.text
+            result = response.json()
+            assert result['total'] == 8 and result['suspect_count'] == 7
+            reviewed.extend(result['items'])
+        assert [len(row['body_code']) for row in reviewed] == [10, 10, 11, 13, 14, 12, 9, 1]
+        filtered = request(client, 'GET', '/api/coding/review-bottles', token, params={
+            'coding_customer_id': source_id, 'body_code': '7', 'page_size': 1,
+        }).json()
+        assert filtered['total'] == filtered['suspect_count'] == 4
+        summary = request(client, 'GET', '/api/coding/summary', token, params={
+            'coding_customer_id': source_id, 'body_code': '7',
+        }).json()
+        assert summary['total'] == 4
+
+        # 中横杠作为编号的一个字符保存，原位数、年份和重复编号限制不变。
+        code = 'ABC20-123456'
+        hyphenated = request(client, 'POST', '/api/quick-entry', token, json={**payload, 'body_code': code})
+        assert hyphenated.status_code == 201, hyphenated.text
+        assert hyphenated.json()['body_code'] == code
+        for invalid_code in ('ABC20-12345', 'ABC20-1234567', 'ABC21-123456'):
+            response = request(client, 'POST', '/api/quick-entry', token, json={**payload, 'body_code': invalid_code})
+            assert response.status_code == 400, response.text
+        duplicate = request(client, 'POST', '/api/quick-entry', token, json={**payload, 'body_code': code})
+        assert duplicate.status_code == 409, duplicate.text
+        reviewed_hyphen = request(client, 'GET', '/api/coding/review-bottles', token, params={
+            'coding_customer_id': source_id, 'body_code': code,
+        }).json()
+        assert reviewed_hyphen['total'] == 1 and reviewed_hyphen['suspect_count'] == 0
+
+
+def test_coding_manufacture_year_validation_and_review_order():
+    from backend.app.database import SessionLocal
+    from backend.app.models import Bottle
+
+    with TestClient(app) as client:
+        token = client.post('/api/auth/login', json={'username': 'admin', 'password': 'Admin@123456'}).json()['access_token']
+        source_id = request(client, 'POST', '/api/bottle-sources', token, json={'name': '年份核对单位', 'is_active': True}).json()['id']
+        spec_id = request(client, 'POST', '/api/bottle-specs', token, json={'name': '年份核对规格', 'inspection_price': 10, 'is_active': True}).json()['id']
+        payload = {'source_id': source_id, 'spec_id': spec_id, 'manufacturer': '年份核对厂家', 'manufacture_date': '2022-09-01'}
+        for code in ('055230000001', '055XX0000001'):
+            response = request(client, 'POST', '/api/quick-entry', token, json={**payload, 'body_code': code})
+            assert response.status_code == 400 and '生产年份' in response.json()['detail']
+        normal = request(client, 'POST', '/api/quick-entry', token, json={**payload, 'body_code': '055220000001'})
+        assert normal.status_code == 201, normal.text
+        normal = normal.json()
+        for change in ({'body_code': '055230000001'}, {'manufacture_date': '2023-09-01'}):
+            response = request(client, 'PUT', f"/api/bottles/{normal['id']}/coding", token, json={**payload, 'body_code': normal['body_code'], **change})
+            assert response.status_code == 400 and '生产年份' in response.json()['detail']
+        assert request(client, 'PUT', f"/api/bottles/{normal['id']}/coding", token, json={**payload, 'body_code': '055220000001'}).status_code == 200
+        # 年份不一致的历史记录只靠年份条件就应计为异常；短码始终在最后。
+        with SessionLocal() as db:
+            for index, code in enumerate(('055230000002', '055220002')):
+                db.add(Bottle(body_code=code, source_id=source_id, spec_id=spec_id,
+                              manufacturer=payload['manufacturer'], manufacture_date=date(2022, 9, 1),
+                              coding_date=date.fromisoformat(normal['coding_date']), coding_sequence=100 + index,
+                              coded_by=normal['coded_by'], zone='GOOD', process_status='INSPECTED', inspection_result='GOOD'))
+            db.commit()
+        pages = [request(client, 'GET', '/api/coding/review-bottles', token, params={
+            'coding_customer_id': source_id, 'page_size': 1, 'page': page,
+        }).json() for page in (1, 2, 3)]
+        assert all(page['total'] == 3 and page['suspect_count'] == 2 for page in pages)
+        assert [page['items'][0]['body_code'] for page in pages] == ['055230000002', '055220000001', '055220002']
+        filtered = request(client, 'GET', '/api/coding/review-bottles', token, params={'coding_customer_id': source_id, 'body_code': '05523'}).json()
+        assert filtered['total'] == filtered['suspect_count'] == 1
+
+
+def test_unverified_review_prioritizes_all_filtered_anomalies_and_inline_corrections():
+    from backend.app.database import SessionLocal
+    from backend.app.models import InspectionDocument, InspectionDocumentLine, UnverifiedBottle, User
+
+    with TestClient(app) as client:
+        token = client.post('/api/auth/login', json={'username': 'admin', 'password': 'Admin@123456'}).json()['access_token']
+        with SessionLocal() as db:
+            user = db.query(User).filter_by(username='admin').one()
+            doc = InspectionDocument(document_no='JY20600101-REVIEW', inspection_date=date(2060, 1, 1),
+                                     customer_name='异常核对测试客户', status='ACTIVE', is_archived=True, created_by=user.id)
+            db.add(doc)
+            db.flush()
+            records = []
+            for seq, code, manufactured, manufacturer in (
+                (1, 'UVR220000001', date(2022, 1, 17), '测试厂家'),
+                (2, 'UVR220002', date(2022, 1, 17), '测试厂家'),
+                (3, 'UVR230000003', date(2022, 1, 17), '测试厂家'),
+                (4, 'UVR2200000004', date(2022, 1, 17), '测试厂家'),
+                (5, 'UVR220000005', None, '测试厂家'),
+                (6, 'UVR220000006', date(2022, 1, 17), ''),
+            ):
+                line = InspectionDocumentLine(document_id=doc.id, sequence=seq, body_code=code,
+                                              manufacture_date=manufactured, manufacturer=manufacturer, volume=35.5)
+                db.add(line)
+                db.flush()
+                record = UnverifiedBottle(inspection_document_id=doc.id, inspection_line_id=line.id,
+                                          sequence=seq, body_code=code, manufacture_date=manufactured, manufacturer=manufacturer,
+                                          error_message='测试驳回', raw_fragment='测试驳回', created_by=user.id)
+                db.add(record)
+                records.append(record)
+            db.commit()
+            doc_id = doc.id
+            mismatch_id = records[2].id
+        items = []
+        for page in (1, 2, 3):
+            result = request(client, 'GET', '/api/unverified-bottles', token, params={
+                'document_no': 'JY20600101-REVIEW', 'page': page, 'page_size': 2,
+            }).json()
+            assert result['total'] == 6 and result['suspect_count'] == 5
+            items.extend(result['items'])
+        assert [row['sequence'] for row in items] == [3, 4, 5, 6, 1, 2]
+        filtered = request(client, 'GET', '/api/unverified-bottles', token, params={
+            'document_no': 'JY20600101-REVIEW', 'body_code': 'UVR23', 'page_size': 1,
+        }).json()
+        assert filtered['total'] == filtered['suspect_count'] == 1
+        bad = request(client, 'PUT', f'/api/unverified-bottles/{mismatch_id}', token, json={'manufacturer': '新厂家'})
+        assert bad.status_code == 400
+        fixed = request(client, 'PUT', f'/api/unverified-bottles/{mismatch_id}', token, json={'body_code': 'UVR220000003', 'manufacturer': '新厂家'})
+        assert fixed.status_code == 200, fixed.text
+        assert fixed.json()['manufacture_date'] == '2022-01-17'
+        document = request(client, 'GET', f'/api/inspection-documents/{doc_id}', token).json()
+        assert any(line['body_code'] == 'UVR220000003' and line['manufacturer'] == '新厂家' for line in document['lines'])
+        result = request(client, 'GET', '/api/unverified-bottles', token, params={'document_no': 'JY20600101-REVIEW'}).json()
+        assert result['suspect_count'] == 4
+
+
+def test_coding_forced_correction_syncs_outbound_retry_documents_without_stock_changes():
+    from backend.app.database import SessionLocal
+    from backend.app.models import Bottle, BottleOutbound, InspectionDocument, InspectionDocumentLine, UnverifiedBottle
+
+    with TestClient(app) as client:
+        token = client.post('/api/auth/login', json={'username': 'admin', 'password': 'Admin@123456'}).json()['access_token']
+        source_id = request(client, 'POST', '/api/bottle-sources', token, json={'name': '统一更正单位', 'is_active': True}).json()['id']
+        spec_id = request(client, 'POST', '/api/bottle-specs', token, json={'name': '统一更正规格', 'inspection_price': 10, 'is_active': True}).json()['id']
+        original = request(client, 'POST', '/api/quick-entry', token, json={
+            'source_id': source_id, 'spec_id': spec_id, 'body_code': 'FTC220000001',
+            'manufacture_date': '2022-09-01', 'manufacturer': '原厂家',
+        }).json()
+        with SessionLocal() as db:
+            bottle = db.get(Bottle, original['id'])
+            bottle.inspection_price = 123
+            docs = []
+            for index in (1, 2):
+                doc = InspectionDocument(document_no=f'JY-FORCE-CORRECTION-{index}', inspection_date=date.today(),
+                                         source_id=source_id, customer_name='统一更正单位', created_by=original['coded_by'], status='ACTIVE')
+                db.add(doc)
+                db.flush()
+                line = InspectionDocumentLine(document_id=doc.id, bottle_id=bottle.id, sequence=1,
+                                              spec_id=spec_id, body_code=bottle.body_code, manufacture_date=bottle.manufacture_date,
+                                              manufacturer=bottle.manufacturer, volume=35.5, inspection_result='GOOD')
+                db.add(line)
+                db.flush()
+                record = UnverifiedBottle(inspection_document_id=doc.id, inspection_line_id=line.id, bottle_id=bottle.id,
+                                          sequence=1, body_code=bottle.body_code, manufacture_date=bottle.manufacture_date,
+                                          manufacturer=bottle.manufacturer, error_message='原驳回信息', raw_fragment='原始文本',
+                                          status='RETRYING' if index == 1 else 'PENDING', created_by=original['coded_by'])
+                db.add(record)
+                docs.append(doc.id)
+            db.commit()
+        outbound = request(client, 'POST', '/api/bottle-outbounds', token, json={
+            'business_date': date.today().isoformat(), 'source_id': source_id, 'customer': '统一更正单位', 'handler': '测试员',
+            'lines': [{'spec_id': spec_id, 'quantity': 1}],
+        })
+        assert outbound.status_code == 201, outbound.text
+        outbound_id = outbound.json()['id']
+        posted = request(client, 'POST', f'/api/bottle-outbounds/{outbound_id}/post', token)
+        assert posted.status_code == 200, posted.text
+        zones = request(client, 'GET', '/api/bottle-zones', token).json()
+        updated = request(client, 'PUT', f"/api/bottles/{original['id']}/coding", token, json={
+            'source_id': source_id, 'spec_id': spec_id, 'body_code': 'FTC220000002',
+            'manufacture_date': '2022-08-01', 'manufacturer': '新厂家',
+        })
+        assert updated.status_code == 200, updated.text
+        data = updated.json()
+        assert data['outbound_id'] == outbound_id and data['zone'] == 'OUTBOUND'
+        assert data['coding_sequence'] == original['coding_sequence']
+        updated_zones = request(client, 'GET', '/api/bottle-zones', token).json()
+        assert {key: value for key, value in updated_zones.items() if key != 'bottles'} == {key: value for key, value in zones.items() if key != 'bottles'}
+        with SessionLocal() as db:
+            assert float(db.get(Bottle, original['id']).inspection_price) == 123
+            outbound = db.get(BottleOutbound, outbound_id)
+            assert outbound.status == 'POSTED'
+            assert [(line.spec_id, line.quantity, line.good_quantity, line.bad_quantity) for line in outbound.lines] == [(spec_id, 1, 1, 0)]
+            for doc_id in docs:
+                line = db.query(InspectionDocumentLine).filter_by(document_id=doc_id).one()
+                assert (line.body_code, line.manufacture_date, line.manufacturer, line.sequence) == ('FTC220000002', date(2022, 8, 1), '新厂家', 1)
+                record = line.unverified_record
+                assert (record.body_code, record.manufacture_date, record.manufacturer, record.error_message) == ('FTC220000002', date(2022, 8, 1), '新厂家', '原驳回信息')
+        assert request(client, 'DELETE', f"/api/bottles/{original['id']}/coding", token).status_code == 400
+
+        viewer = request(client, 'POST', '/api/users', token, json={
+            'username': 'force_coding_viewer', 'name': '只读核对员', 'password': 'Viewer@1234', 'permissions': ['coding:view'],
+        })
+        assert viewer.status_code == 201
+        viewer_token = client.post('/api/auth/login', json={'username': 'force_coding_viewer', 'password': 'Viewer@1234'}).json()['access_token']
+        assert request(client, 'PUT', f"/api/bottles/{original['id']}/coding", viewer_token, json={
+            'source_id': source_id, 'spec_id': spec_id, 'body_code': 'FTC220000003',
+            'manufacture_date': '2022-08-01', 'manufacturer': '无权限更正',
+        }).status_code == 403

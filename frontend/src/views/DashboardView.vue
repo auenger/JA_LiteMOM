@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, defineAsyncComponent, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import api, { errorMessage } from '../api'
 import { has } from '../auth'
@@ -8,6 +8,7 @@ import PageHeader from '../components/PageHeader.vue'
 import EmptyState from '../components/EmptyState.vue'
 import StatusTag from '../components/StatusTag.vue'
 
+const FactoryTwin = defineAsyncComponent(() => import('../components/FactoryTwin.vue'))
 const router = useRouter()
 const loading = ref(true)
 const error = ref('')
@@ -61,11 +62,14 @@ onMounted(load)
     </PageHeader>
     <el-alert v-if="error" :title="error" type="error" :closable="false" class="mb-16" />
 
+    <FactoryTwin />
+
     <div class="metric-grid dashboard-metrics">
       <div class="metric"><span>当日入库（{{ data?.target_date || today() }}）</span><strong>{{ data?.today_inbound_total || 0 }}</strong><small>{{ data?.today_batch_count || 0 }} 个有效批次</small></div>
       <div class="metric"><span>待检测区</span><strong>{{ zones.pending || 0 }}</strong><small>含待抄码和已抄码</small></div>
       <div class="metric"><span>暂存区</span><strong>{{ zones.temporary || 0 }}</strong><small>暂存钢瓶数量</small></div>
-      <div class="metric"><span>报废区</span><strong>{{ zones.scrap || 0 }}</strong><small>报废钢瓶数量</small></div>
+      <div class="metric"><span>暂存报废</span><strong>{{ zones.temporary_scrap || 0 }}</strong><small>入库数量余额</small></div>
+      <div class="metric"><span>检后报废</span><strong>{{ zones.inspected_scrap || 0 }}</strong><small>已判废且尚未出库的瓶子</small></div>
       <div class="metric"><span>良品区</span><strong>{{ zones.good || 0 }}</strong><small>仅由检测转入</small></div>
       <div class="metric"><span>不良品区</span><strong>{{ zones.bad || 0 }}</strong><small>仅由检测转入</small></div>
     </div>
@@ -73,9 +77,9 @@ onMounted(load)
     <section class="surface business-summary-panel">
         <div class="surface-header daily-header"><div><h2>钢瓶业务汇总</h2><span>日、月、年分别选择统计区间</span></div></div>
         <div class="period-grid">
-          <article class="period-card"><header><strong>每日汇总</strong><el-date-picker v-model="dailyRange" type="daterange" value-format="YYYY-MM-DD" :clearable="false" unlink-panels range-separator="至" start-placeholder="开始日期" end-placeholder="结束日期" @change="load" /></header><span class="period-range">{{ rangeLabel(dailyRange) }}</span><div class="period-values"><div><span>总入库</span><b>{{ daily.inbound || 0 }}</b></div><div><span>总出库</span><b>{{ daily.outbound || 0 }}</b></div><div><span>已检</span><b>{{ daily.inspected || 0 }}</b></div><div><span>未检</span><b>{{ daily.uninspected || 0 }}</b></div><div><span>暂存</span><b>{{ daily.temporary || 0 }}</b></div><div><span>报废</span><b>{{ daily.scrap || 0 }}</b></div></div><small>共 {{ daily.batch_count || 0 }} 个有效入库批次</small></article>
-          <article class="period-card"><header><strong>月度汇总</strong><el-date-picker v-model="monthlyRange" type="monthrange" value-format="YYYY-MM" format="YYYY年MM月" :clearable="false" unlink-panels range-separator="至" start-placeholder="开始月份" end-placeholder="结束月份" @change="load" /></header><span class="period-range">{{ rangeLabel(monthlyRange) }}</span><div class="period-values"><div><span>总入库</span><b>{{ monthly.inbound || 0 }}</b></div><div><span>总出库</span><b>{{ monthly.outbound || 0 }}</b></div><div><span>已检</span><b>{{ monthly.inspected || 0 }}</b></div><div><span>未检</span><b>{{ monthly.uninspected || 0 }}</b></div><div><span>暂存</span><b>{{ monthly.temporary || 0 }}</b></div><div><span>报废</span><b>{{ monthly.scrap || 0 }}</b></div></div><small>共 {{ monthly.batch_count || 0 }} 个有效入库批次</small></article>
-          <article class="period-card"><header><strong>年度汇总</strong><el-date-picker v-model="yearlyRange" type="yearrange" value-format="YYYY" format="YYYY年" :clearable="false" unlink-panels range-separator="至" start-placeholder="开始年份" end-placeholder="结束年份" @change="load" /></header><span class="period-range">{{ rangeLabel(yearlyRange, ' 年') }}</span><div class="period-values"><div><span>总入库</span><b>{{ yearly.inbound || 0 }}</b></div><div><span>总出库</span><b>{{ yearly.outbound || 0 }}</b></div><div><span>已检</span><b>{{ yearly.inspected || 0 }}</b></div><div><span>未检</span><b>{{ yearly.uninspected || 0 }}</b></div><div><span>暂存</span><b>{{ yearly.temporary || 0 }}</b></div><div><span>报废</span><b>{{ yearly.scrap || 0 }}</b></div></div><small>共 {{ yearly.batch_count || 0 }} 个有效入库批次</small></article>
+          <article class="period-card"><header><strong>每日汇总</strong><el-date-picker v-model="dailyRange" type="daterange" value-format="YYYY-MM-DD" :clearable="false" unlink-panels range-separator="至" start-placeholder="开始日期" end-placeholder="结束日期" @change="load" /></header><span class="period-range">{{ rangeLabel(dailyRange) }}</span><div class="period-values"><div><span>总入库</span><b>{{ daily.inbound || 0 }}</b></div><div><span>总出库</span><b>{{ daily.outbound || 0 }}</b></div><div><span>已检</span><b>{{ daily.inspected || 0 }}</b></div><div><span>未检</span><b>{{ daily.uninspected || 0 }}</b></div><div><span>暂存</span><b>{{ daily.temporary || 0 }}</b></div><div><span>入库报废</span><b>{{ daily.scrap || 0 }}</b></div></div><small>共 {{ daily.batch_count || 0 }} 个有效入库批次</small></article>
+          <article class="period-card"><header><strong>月度汇总</strong><el-date-picker v-model="monthlyRange" type="monthrange" value-format="YYYY-MM" format="YYYY年MM月" :clearable="false" unlink-panels range-separator="至" start-placeholder="开始月份" end-placeholder="结束月份" @change="load" /></header><span class="period-range">{{ rangeLabel(monthlyRange) }}</span><div class="period-values"><div><span>总入库</span><b>{{ monthly.inbound || 0 }}</b></div><div><span>总出库</span><b>{{ monthly.outbound || 0 }}</b></div><div><span>已检</span><b>{{ monthly.inspected || 0 }}</b></div><div><span>未检</span><b>{{ monthly.uninspected || 0 }}</b></div><div><span>暂存</span><b>{{ monthly.temporary || 0 }}</b></div><div><span>入库报废</span><b>{{ monthly.scrap || 0 }}</b></div></div><small>共 {{ monthly.batch_count || 0 }} 个有效入库批次</small></article>
+          <article class="period-card"><header><strong>年度汇总</strong><el-date-picker v-model="yearlyRange" type="yearrange" value-format="YYYY" format="YYYY年" :clearable="false" unlink-panels range-separator="至" start-placeholder="开始年份" end-placeholder="结束年份" @change="load" /></header><span class="period-range">{{ rangeLabel(yearlyRange, ' 年') }}</span><div class="period-values"><div><span>总入库</span><b>{{ yearly.inbound || 0 }}</b></div><div><span>总出库</span><b>{{ yearly.outbound || 0 }}</b></div><div><span>已检</span><b>{{ yearly.inspected || 0 }}</b></div><div><span>未检</span><b>{{ yearly.uninspected || 0 }}</b></div><div><span>暂存</span><b>{{ yearly.temporary || 0 }}</b></div><div><span>入库报废</span><b>{{ yearly.scrap || 0 }}</b></div></div><small>共 {{ yearly.batch_count || 0 }} 个有效入库批次</small></article>
         </div>
     </section>
 
@@ -95,7 +99,7 @@ onMounted(load)
 </template>
 
 <style scoped>
-.dashboard-metrics { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+.dashboard-metrics { grid-template-columns: repeat(7, minmax(0, 1fr)); }
 .business-summary-panel { margin-bottom: 16px; }
 .daily-header > div:first-child span { display: block; color: var(--ja-muted); font-size: 11px; margin-top: 3px; }
 .period-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; padding: 18px; }

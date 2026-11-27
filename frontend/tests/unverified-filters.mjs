@@ -12,6 +12,8 @@ const today = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai', year
 try {
   const page = await browser.newPage()
   const user = { id: 1, username: 'admin', name: '测试管理员', is_active: true, is_superadmin: true, permissions: [] }
+  let savedPayload = null
+  let poolRow = { id: 1, inspection_document_id: 1, inspection_line_id: 1, document_no: 'JY20260912', inspection_date: '2026-09-12', sequence: 1, body_code: 'UVR230000001', manufacture_date: '2022-01-17', manufacturer: '', spec_name: '15kg', volume: '35.50', wall_thickness: '2.45', inspection_price: '30.00', customer_name: '测试客户', inspector_name: '测试员', error_message: '气瓶信息不存在' }
   let poolTotal = 0
   let batchPayload = null
   let exportCalls = 0
@@ -20,12 +22,12 @@ try {
   page.on('request', (request) => {
     const path = new URL(request.url()).pathname
     if (path === '/api/auth/me') request.respond({ status: 200, contentType: 'application/json', body: JSON.stringify(user) })
-    else if (path === '/api/unverified-bottles') request.respond({ status: 200, contentType: 'application/json', body: JSON.stringify({ items: poolTotal ? [{
-      id: 1, inspection_document_id: 1, inspection_line_id: 1, document_no: 'JY20260912', inspection_date: '2026-09-12',
-      sequence: 1, body_code: 'BOTTLE-0001', manufacture_date: '2022-01-17', manufacturer: '测试厂家',
-      spec_name: '15kg', volume: '35.50', wall_thickness: '2.45', inspection_price: '30.00',
-      customer_name: '测试客户', inspector_name: '测试员', error_message: '气瓶信息不存在',
-    }] : [], total: poolTotal }) })
+    else if (path === '/api/unverified-bottles') request.respond({ status: 200, contentType: 'application/json', body: JSON.stringify({ items: poolTotal ? [poolRow] : [], total: poolTotal, suspect_count: poolTotal && (poolRow.body_code.slice(3, 5) !== poolRow.manufacture_date.slice(2, 4) || !poolRow.manufacturer) ? 1 : 0 }) })
+    else if (path === '/api/unverified-bottles/1' && request.method() === 'PUT') {
+      savedPayload = JSON.parse(request.postData())
+      poolRow = { ...poolRow, ...savedPayload }
+      request.respond({ status: 200, contentType: 'application/json', body: JSON.stringify(poolRow) })
+    }
     else if (path === '/api/unverified-bottles/create-retry-document' && request.method() === 'POST') {
       batchPayload = JSON.parse(request.postData())
       poolTotal = 0
@@ -73,6 +75,20 @@ try {
   await page.setViewport({ width: 1366, height: 800, deviceScaleFactor: 1 })
   await page.goto(`${baseUrl}/unverified-bottles`, { waitUntil: 'networkidle0' })
   await page.waitForSelector('.batch-toolbar button')
+  assert.match(await page.$eval('.review-hint', el => el.textContent), /1 只信息异常.*小于 10 位/)
+  assert.equal(await page.$$eval('td.suspect-warning-cell', els => els.length), 2)
+  assert.ok(await page.$eval('tbody', el => el.textContent.includes('生产年份不一致')))
+  await page.$$eval('tbody button', buttons => buttons.find(button => button.textContent?.trim() === '编辑')?.click())
+  await page.waitForSelector('input[aria-label="更正瓶身编号"]')
+  await page.$$eval('tbody button', buttons => buttons.find(button => button.textContent?.trim() === '保存更正')?.click())
+  await page.waitForFunction(() => [...document.querySelectorAll('.el-message')].some(el => el.textContent.includes('生产年份后两位不一致')))
+  assert.equal(savedPayload, null)
+  await page.$eval('input[aria-label="更正瓶身编号"]', input => { input.value = 'UVR220000001'; input.dispatchEvent(new Event('input', { bubbles: true })) })
+  await page.type('input[aria-label="更正生产厂家"]', '更正厂家')
+  await page.$$eval('tbody button', buttons => buttons.find(button => button.textContent?.trim() === '保存更正')?.click())
+  await page.waitForFunction(() => !document.querySelector('input[aria-label="更正瓶身编号"]'))
+  assert.deepEqual(savedPayload, { body_code: 'UVR220000001', manufacture_date: '2022-01-17', manufacturer: '更正厂家' })
+  assert.equal(await page.$$eval('td.suspect-warning-cell', els => els.length), 0)
   assert.equal(await page.$eval('.retry-actions input', input => input.value), today)
   await page.click('.retry-actions .el-input__wrapper')
   await page.waitForSelector('.el-date-table td.available')
@@ -102,9 +118,9 @@ try {
   await page.$$eval('.el-table__body-wrapper tbody tr:first-child button', (buttons) => buttons.find((button) => button.textContent?.includes('编辑'))?.click())
   await page.waitForSelector('.spec-summary')
   assert.match(await page.$eval('.spec-summary', (element) => element.textContent), /15kg.*35\.50 L.*2\.45 mm.*30\.00/s)
-  assert.equal(await page.$eval('input[placeholder="输入年月，如 2022.09"]', (input) => input.value), '2022.01')
-  await page.$eval('.el-dialog__footer button', (button) => button.click())
-  await page.waitForSelector('.el-dialog', { hidden: true })
+  assert.equal(await page.$eval('input[aria-label="更正生产日期"]', (input) => input.value), '2022.01')
+  await page.$$eval('tbody button', buttons => buttons.find(button => button.textContent?.trim() === '取消')?.click())
+  await page.waitForSelector('input[aria-label="更正瓶身编号"]', { hidden: true })
   await page.click('.batch-toolbar button')
   await page.waitForSelector('.el-message-box')
   await page.click('.el-message-box__btns .el-button--primary')

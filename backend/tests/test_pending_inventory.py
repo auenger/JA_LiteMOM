@@ -26,31 +26,28 @@ def pending(report,spec):
     return next(r for r in report['tables']['balance']['rows'] if r['metric']=='BALANCE_PENDING' and r['spec_id']==spec)['values']
 
 
-def test_pending_removes_resolved_without_double_deducting_outbound(setup):
+def test_ledger_retains_coded_stock_and_deducts_outbound_once(setup):
     client,engine,_,actor=setup
     source,spec,ids,outbound=seed(engine,actor)
     def daily():
         r=client.get('/api/daily-inventory',params={'date_from':'2050-01-30','date_to':'2050-02-03','source_id':source});assert r.status_code==200,r.text
         return pending(r.json(),spec)
-    assert daily()=={'2050-01-30':10,'2050-01-31':5,'2050-02-01':5,'2050-02-02':5,'2050-02-03':4}
+    assert daily()=={'2050-01-30':10,'2050-01-31':10,'2050-02-01':9,'2050-02-02':9,'2050-02-03':9}
     report=client.get('/api/monthly-inventory',params={'month_from':'2050-01','month_to':'2050-02','source_id':source}).json()
-    assert pending(report,spec)=={'2050-01':5,'2050-02':4}
-    # Changing GOOD to BAD does not deduct pending again.
+    assert pending(report,spec)=={'2050-01':10,'2050-02':9}
     assert client.put(f'/api/bottles/{ids[0]}/status',json={'zone':'BAD','returned_to_customer':True}).status_code==200
-    assert daily()['2050-02-02']==5
-    # A cancelled outbound restores quality stock but must not restore pending.
+    assert daily()['2050-02-02']==9
     from backend.app.models import Bottle, BottleOutbound
     with Session(engine) as db:
         db.get(BottleOutbound,outbound).status='VOID'
         for bid,zone in [(ids[3],'GOOD'),(ids[4],'BAD')]:
             bottle=db.get(Bottle,bid);bottle.zone=zone;bottle.outbound_id=None;bottle.outbound_origin_zone=None
         db.commit()
-    assert daily()['2050-02-02']==5
-    # Explicit inventory counts still take priority and roll forward.
+    assert daily()['2050-02-02']==10
     r=client.put('/api/daily-inventory/value',json={'business_date':'2050-02-01','source_id':source,'spec_id':spec,'metric':'BALANCE_PENDING','value':8})
     assert r.status_code==200,r.text
     assert daily()['2050-02-02']==8
-    assert daily()['2050-02-03']==7
+    assert daily()['2050-02-03']==8
 
 
 def test_return_flag_is_persistent_filterable_and_does_not_create_outbound(setup):

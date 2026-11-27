@@ -29,8 +29,36 @@ const loading = ref(false)
 const page = ref(1)
 const pageSize = ref(20)
 const total = ref(0)
-const filters = reactive({ business_date_range: [] as string[], source_id: undefined as number | undefined })
-const activeTab = ref<'inbound' | 'outbound'>(route.query.tab === 'outbound' || (!has('bottle_inbound:view') && has('bottle_outbound:view')) ? 'outbound' : 'inbound')
+const filters = reactive({ business_date_range: [] as string[], source_id: undefined as number | undefined, spec_id: undefined as number | undefined })
+const activeTab = ref<'inbound' | 'outbound' | 'summary'>(route.query.tab === 'outbound' || (!has('bottle_inbound:view') && has('bottle_outbound:view')) ? 'outbound' : 'inbound')
+const canReconcile = computed(() => has('bottle_inbound:view') && has('bottle_outbound:view'))
+const summaryRows = ref<{ spec_id: number; spec_name: string; inbound_pending_quantity: number; inbound_temporary_quantity: number; inbound_scrap_quantity: number; outbound_quantity: number }[]>([])
+const summaryLoading = ref(false)
+const summaryCaption = ref('')
+let summaryRequest = 0
+async function loadSummary() {
+  const request = ++summaryRequest
+  summaryRows.value = []; summaryCaption.value = ''; summaryLoading.value = false
+  if (!canReconcile.value || filters.business_date_range?.length !== 2) return
+  const [date_from, date_to] = filters.business_date_range
+  const spec_id = filters.spec_id
+  const source_id = filters.source_id
+  summaryLoading.value = true
+  try {
+    const { data } = await api.get('/bottle-movement-summary', { params: { date_from, date_to, source_id, spec_id } })
+    if (request !== summaryRequest) return
+    summaryRows.value = data.items
+    summaryCaption.value = `${date_from} 至 ${date_to} · ${source_id ? sourceName(source_id) : '全部客户'} · ${spec_id ? specs.value.find(item => item.id === spec_id)?.name || '所选规格' : '全部规格'}`
+  } catch (err) { if (request === summaryRequest) ElMessage.error(errorMessage(err)) }
+  finally { if (request === summaryRequest) summaryLoading.value = false }
+}
+const summaryTableRows = computed(() => summaryCaption.value ? [...summaryRows.value, {
+  spec_id: -1, spec_name: '合计',
+  inbound_pending_quantity: summaryRows.value.reduce((sum, row) => sum + row.inbound_pending_quantity, 0),
+  inbound_temporary_quantity: summaryRows.value.reduce((sum, row) => sum + row.inbound_temporary_quantity, 0),
+  inbound_scrap_quantity: summaryRows.value.reduce((sum, row) => sum + row.inbound_scrap_quantity, 0),
+  outbound_quantity: summaryRows.value.reduce((sum, row) => sum + row.outbound_quantity, 0),
+}] : [])
 const outboundSearchVersion = ref(0)
 const dialog = ref(false)
 const editingId = ref<number | null>(null)
@@ -52,6 +80,7 @@ async function load() {
       date_from: filters.business_date_range?.[0] || undefined,
       date_to: filters.business_date_range?.[1] || undefined,
       source_id: filters.source_id,
+      spec_id: filters.spec_id,
     }
     const [docs, options] = await Promise.all([has('bottle_inbound:view') ? api.get('/bottle-inbounds', { params }) : Promise.resolve({ data: { items: [], total: 0 } }), api.get('/options')])
     rows.value = docs.data.items; total.value = docs.data.total; sources.value = options.data.sources; specs.value = options.data.specs; users.value = options.data.users
@@ -77,8 +106,8 @@ async function action(row: BottleInbound, type: 'post' | 'void' | 'delete' | 'pu
   } catch (err: any) { if (err !== 'cancel') ElMessage.error(errorMessage(err)) }
 }
 function sourceName(id: number) { return sources.value.find((item) => item.id === id)?.name || `单位 #${id}` }
-function search() { page.value = 1; load(); outboundSearchVersion.value += 1 }
-function resetFilters() { Object.assign(filters, { business_date_range: [], source_id: undefined }); search() }
+function search() { page.value = 1; load(); outboundSearchVersion.value += 1; loadSummary() }
+function resetFilters() { Object.assign(filters, { business_date_range: [], source_id: undefined, spec_id: undefined }); search() }
 onMounted(load)
 function pageChanged(nextPage: number, nextSize: number) { page.value = nextPage; pageSize.value = nextSize; load() }
 </script>
@@ -92,11 +121,25 @@ function pageChanged(nextPage: number, nextSize: number) { page.value = nextPage
         <el-select v-model="filters.source_id" filterable clearable placeholder="选择客户">
           <el-option v-for="item in sources" :key="item.id" :label="item.name" :value="item.id" />
         </el-select>
+        <el-select v-model="filters.spec_id" filterable clearable placeholder="选择钢瓶规格">
+          <el-option v-for="item in specs" :key="item.id" :label="item.name" :value="item.id" />
+        </el-select>
         <el-button type="primary" @click="search"><GameIcon name="search" />查询</el-button>
         <el-button @click="resetFilters">重置</el-button>
       </div>
       <ReceiptWordExport v-if="has('bottle_inbound:export')" :inbound-ids="selectedInbounds.map(row => row.id)" :outbound-ids="selectedOutbounds.map(row => row.id)" @clear="clearReceiptSelection" />
-      <el-tabs v-model="activeTab" class="history-tabs">
+      <el-tabs v-model="activeTab" class="history-tabs" @tab-change="activeTab === 'summary' && loadSummary()">
+        <el-tab-pane v-if="canReconcile" label="查询对账" name="summary">
+          <div class="surface-header"><h2>按规格汇总</h2><span class="muted">{{ summaryCaption || '请选择日期范围后查询' }}</span></div>
+          <el-alert title="按业务日期统计（含起止日期），仅计已生效单据，覆盖全部查询结果。单位：只。" type="info" :closable="false" />
+          <el-table v-loading="summaryLoading" :data="summaryTableRows" stripe row-key="spec_id" empty-text="请选择日期范围后查询">
+            <el-table-column prop="spec_name" label="规格" />
+            <el-table-column prop="inbound_pending_quantity" label="待检入库（只）" align="right" />
+            <el-table-column prop="inbound_temporary_quantity" label="暂存入库（只）" align="right" />
+            <el-table-column prop="inbound_scrap_quantity" label="报废入库（只）" align="right" />
+            <el-table-column prop="outbound_quantity" label="出库总数（只）" align="right" />
+          </el-table>
+        </el-tab-pane>
         <el-tab-pane label="入库" name="inbound">
           <div class="surface-header"><h2>入库记录</h2><span class="muted">共 {{ total }} 条</span><el-button @click="load"><GameIcon name="refresh" />刷新</el-button></div>
           <el-table ref="inboundTable" v-show="has('bottle_inbound:view') && rows.length" v-loading="loading" :data="rows" row-key="id" stripe @selection-change="selectedInbounds = $event">
@@ -124,11 +167,11 @@ function pageChanged(nextPage: number, nextSize: number) { page.value = nextPage
           <el-button v-if="row.status === 'VOID' && auth.user?.is_superadmin" link type="danger" @click="action(row, 'purge')">彻底删除</el-button>
         </template></el-table-column>
           </el-table>
-          <EmptyState v-if="!has('bottle_inbound:view') || !rows.length" :title="!has('bottle_inbound:view') ? '暂无入库记录查看权限' : loading ? '正在加载' : '没有符合条件的钢瓶入库记录'" :description="has('bottle_inbound:view') ? '请调整日期区间或客户后重新查询。' : ''" />
+          <EmptyState v-if="!has('bottle_inbound:view') || !rows.length" :title="!has('bottle_inbound:view') ? '暂无入库记录查看权限' : loading ? '正在加载' : '没有符合条件的钢瓶入库记录'" :description="has('bottle_inbound:view') ? '请调整日期区间、客户或钢瓶规格后重新查询。' : ''" />
           <TablePagination v-if="has('bottle_inbound:view')" :page="page" :page-size="pageSize" :total="total" @change="pageChanged" />
         </el-tab-pane>
         <el-tab-pane label="出库" name="outbound" lazy>
-          <BottleOutboundView ref="outboundTable" v-if="has('bottle_outbound:view')" embedded :selectable="has('bottle_inbound:export')" @selection-change="selectedOutbounds = $event" :date-range="filters.business_date_range" :source-id="filters.source_id" :search-version="outboundSearchVersion" />
+          <BottleOutboundView ref="outboundTable" v-if="has('bottle_outbound:view')" embedded :selectable="has('bottle_inbound:export')" @selection-change="selectedOutbounds = $event" :date-range="filters.business_date_range" :source-id="filters.source_id" :spec-id="filters.spec_id" :search-version="outboundSearchVersion" />
           <EmptyState v-else title="暂无出库记录查看权限" />
         </el-tab-pane>
       </el-tabs>
@@ -151,4 +194,4 @@ function pageChanged(nextPage: number, nextSize: number) { page.value = nextPage
   </div>
 </template>
 
-<style scoped>.history-shell{overflow:hidden}.inbound-filters{display:grid;grid-template-columns:minmax(260px,380px) minmax(160px,240px) 92px 72px;gap:10px;align-items:center;padding:16px;border-bottom:1px solid var(--ja-border)}.inbound-filters :deep(.el-date-editor){width:100%;min-width:0}.history-tabs{padding:0 16px 16px}.history-tabs :deep(.el-tabs__header){margin:0 0 4px}.history-tabs :deep(.el-tabs__nav-wrap){padding-top:10px}.spec-detail-table{width:100%;border-collapse:separate;border-spacing:0;overflow:hidden;font-size:12px;border:1px solid #e3e7eb;border-radius:8px;background:#fff}.spec-detail-table th,.spec-detail-table td{padding:6px 10px;text-align:right;border-right:1px solid #edf0f2;border-bottom:1px solid #edf0f2;white-space:nowrap}.spec-detail-table th:first-child,.spec-detail-table td:first-child{text-align:left}.spec-detail-table th{color:var(--ja-muted);font-size:11px;font-weight:600;background:#f5f7f8}.spec-detail-table th:last-child,.spec-detail-table td:last-child{border-right:0}.spec-detail-table tbody tr:last-child td{border-bottom:0}.spec-editor-title{display:flex;justify-content:space-between;margin:8px 0 10px}.spec-editor-title span{color:var(--ja-muted)}.spec-edit-list{display:grid;gap:9px;margin-bottom:14px}.spec-edit-row{display:grid;grid-template-columns:minmax(110px,1fr) repeat(3,120px);gap:10px;align-items:end;padding:12px;background:#f7f8f9;border-radius:var(--ja-radius)}.spec-edit-row label{color:var(--ja-muted);font-size:11px}.spec-edit-row :deep(.el-input-number){width:100%;margin-top:4px}@media(max-width:760px){.inbound-filters{grid-template-columns:1fr 1fr}.inbound-filters .el-button{margin-left:0}.history-tabs{padding:0 10px 12px}.spec-edit-row{grid-template-columns:1fr 1fr}.spec-edit-row>strong{grid-column:1/-1}}</style>
+<style scoped>.history-shell{overflow:hidden}.inbound-filters{display:grid;grid-template-columns:minmax(260px,380px) minmax(140px,200px) minmax(140px,200px) 92px 72px;gap:10px;align-items:center;padding:16px;border-bottom:1px solid var(--ja-border)}.inbound-filters :deep(.el-date-editor){width:100%;min-width:0}.history-tabs{padding:0 16px 16px}.history-tabs :deep(.el-tabs__header){margin:0 0 4px}.history-tabs :deep(.el-tabs__nav-wrap){padding-top:10px}.spec-detail-table{width:100%;border-collapse:separate;border-spacing:0;overflow:hidden;font-size:12px;border:1px solid #e3e7eb;border-radius:8px;background:#fff}.spec-detail-table th,.spec-detail-table td{padding:6px 10px;text-align:right;border-right:1px solid #edf0f2;border-bottom:1px solid #edf0f2;white-space:nowrap}.spec-detail-table th:first-child,.spec-detail-table td:first-child{text-align:left}.spec-detail-table th{color:var(--ja-muted);font-size:11px;font-weight:600;background:#f5f7f8}.spec-detail-table th:last-child,.spec-detail-table td:last-child{border-right:0}.spec-detail-table tbody tr:last-child td{border-bottom:0}.spec-editor-title{display:flex;justify-content:space-between;margin:8px 0 10px}.spec-editor-title span{color:var(--ja-muted)}.spec-edit-list{display:grid;gap:9px;margin-bottom:14px}.spec-edit-row{display:grid;grid-template-columns:minmax(110px,1fr) repeat(3,120px);gap:10px;align-items:end;padding:12px;background:#f7f8f9;border-radius:var(--ja-radius)}.spec-edit-row label{color:var(--ja-muted);font-size:11px}.spec-edit-row :deep(.el-input-number){width:100%;margin-top:4px}@media(max-width:760px){.inbound-filters{grid-template-columns:1fr 1fr}.inbound-filters .el-button{margin-left:0}.history-tabs{padding:0 10px 12px}.spec-edit-row{grid-template-columns:1fr 1fr}.spec-edit-row>strong{grid-column:1/-1}}</style>

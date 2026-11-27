@@ -17,7 +17,7 @@ if TYPE_CHECKING:
     from .models import InspectionDocument
 
 
-SENDING_UNIT = "锦安特种设备检测有限公司"
+INSPECTION_UNIT = "锦安特种设备检测有限公司"
 TABLE_HEADERS = (
     "序号", "气瓶编号", "制造单位", "规格\n型号", "制造日期", "产权单位",
     "上次检验日期", "初步外观检查情况（合格打“√”，不合格打“×”并注明缺陷）", "处置结果", "备注",
@@ -104,7 +104,7 @@ def render_inspection_receipt_word(
     heading.columns[1].width = Cm(13.4)
     _set_table_width(heading, 27.9)
     _set_widths(heading.rows[0], (14.5, 13.4))
-    _write_cell(heading.cell(0, 0), f"检验单位名称：{document.customer_name}", size=9)
+    _write_cell(heading.cell(0, 0), f"检验单位名称：{INSPECTION_UNIT}", size=9)
     _write_cell(heading.cell(0, 1), f"记录编号：JA-JSJL-{document.inspection_date:%y}{document.id:03d}", size=9)
 
     info = report.add_table(rows=4, cols=4)
@@ -118,7 +118,7 @@ def render_inspection_receipt_word(
         _set_widths(row, info_widths)
     _set_borders(info)
     _write_cell(info.cell(0, 0).merge(info.cell(0, 3)), "一、送检单位基本信息", bold=True)
-    for column, value in enumerate(("送检单位名称", SENDING_UNIT, "联系人", contact or "")):
+    for column, value in enumerate(("送检单位名称", document.customer_name, "联系人", contact or "")):
         _write_cell(info.cell(1, column), value)
     sent_date = document.inspection_date
     for column, value in enumerate(("联系电话", phone or "", "送检日期", f"{sent_date.year}年{sent_date.month}月{sent_date.day}日")):

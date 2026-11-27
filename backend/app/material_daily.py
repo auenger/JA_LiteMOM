@@ -8,10 +8,10 @@ from decimal import Decimal
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 from sqlalchemy import select, func, update
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, aliased
 
 from .database import get_db
-from .models import Material, MaterialDailyEntry, MaterialDailyLog, MaterialDocument, MaterialDocumentLine, User
+from .models import Material, MaterialDailyEntry, MaterialDailyLog, MaterialDailyLogCorrection, MaterialDocument, MaterialDocumentLine, User
 from .schemas import MaterialOut
 from .security import require
 
@@ -22,6 +22,29 @@ class DailyUpdate(BaseModel):
     inbound: Decimal = Field(ge=0, max_digits=18, decimal_places=2)
     outbound: Decimal = Field(ge=0, max_digits=18, decimal_places=2)
     version: int = Field(ge=0)
+
+
+class LogUpdate(BaseModel):
+    business_date: date
+    inbound_change: Decimal = Field(max_digits=18, decimal_places=2)
+    outbound_change: Decimal = Field(max_digits=18, decimal_places=2)
+    note: str = Field(default="", max_length=500)
+    edit_version: int = Field(ge=0)
+
+
+def log_out(log, correction=None):
+    return dict(
+        id=log.id, material_id=log.material_id, material_name=log.material_name, unit=log.unit,
+        business_date=correction.business_date if correction else log.business_date,
+        original_business_date=log.business_date,
+        old_inbound=log.old_inbound, inbound=log.inbound, old_outbound=log.old_outbound, outbound=log.outbound,
+        inbound_change=correction.inbound_change if correction else log.inbound - log.old_inbound,
+        outbound_change=correction.outbound_change if correction else log.outbound - log.old_outbound,
+        balance_after=log.balance_after, created_by=log.created_by, operator_name=log.operator_name, created_at=log.created_at,
+        note=correction.note if correction else "", edit_version=correction.id if correction else 0,
+        edited_by_name=correction.operator_name if correction else None,
+        edited_at=correction.created_at if correction else None,
+    )
 
 
 def movements(db, material_id=None):
@@ -131,17 +154,103 @@ def list_logs(business_date: date | None = None, material_id: int | None = None,
               _: User = Depends(require("material_daily_logs:view"))):
     if date_from and date_to and date_from > date_to:
         raise HTTPException(400, "开始日期不能晚于结束日期")
-    stmt = select(MaterialDailyLog)
+    latest = select(MaterialDailyLogCorrection.log_id, func.max(MaterialDailyLogCorrection.id).label("id")).group_by(MaterialDailyLogCorrection.log_id).subquery()
+    correction = aliased(MaterialDailyLogCorrection)
+    stmt = select(MaterialDailyLog, correction).outerjoin(latest, latest.c.log_id == MaterialDailyLog.id).outerjoin(correction, correction.id == latest.c.id)
+    effective_date = func.coalesce(correction.business_date, MaterialDailyLog.business_date)
     if business_date is not None:
-        stmt = stmt.where(MaterialDailyLog.business_date == business_date)
+        stmt = stmt.where(effective_date == business_date)
     if date_from is not None:
-        stmt = stmt.where(MaterialDailyLog.business_date >= date_from)
+        stmt = stmt.where(effective_date >= date_from)
     if date_to is not None:
-        stmt = stmt.where(MaterialDailyLog.business_date <= date_to)
+        stmt = stmt.where(effective_date <= date_to)
     if query.strip():
         stmt = stmt.where(MaterialDailyLog.material_name.contains(query.strip(), autoescape=True))
     if material_id is not None:
         stmt = stmt.where(MaterialDailyLog.material_id == material_id)
     total = db.scalar(select(func.count()).select_from(stmt.subquery()))
-    items = db.scalars(stmt.order_by(MaterialDailyLog.id.desc()).offset((page - 1) * page_size).limit(page_size)).all()
-    return {"items": items, "total": total}
+    items = db.execute(stmt.order_by(MaterialDailyLog.id.desc()).offset((page - 1) * page_size).limit(page_size)).all()
+    return {"items": [log_out(log, change) for log, change in items], "total": total}
+
+
+@router.get("/logs/{log_id}/corrections")
+def log_corrections(log_id: int, _: User = Depends(require("material_daily_logs:view")), db: Session = Depends(get_db)):
+    if not db.get(MaterialDailyLog, log_id):
+        raise HTTPException(404, "出入库日志不存在")
+    return {"items": db.scalars(select(MaterialDailyLogCorrection).where(MaterialDailyLogCorrection.log_id == log_id)
+                               .order_by(MaterialDailyLogCorrection.id.desc())).all()}
+
+
+@router.put("/logs/{log_id}")
+def edit_log(log_id: int, payload: LogUpdate, _: User = Depends(require("material_daily_logs:view")),
+             user: User = Depends(require("material_daily:update")), db: Session = Depends(get_db)):
+    material_id = db.scalar(select(MaterialDailyLog.material_id).where(MaterialDailyLog.id == log_id))
+    if material_id is None:
+        raise HTTPException(404, "出入库日志不存在")
+    # Same material-first lock order as daily updates; serialize SQLite writes too.
+    db.execute(update(Material).where(Material.id == material_id).values(stock=Material.stock))
+    material = db.scalar(select(Material).where(Material.id == material_id).with_for_update())
+    if not material:
+        raise HTTPException(404, "原材料不存在")
+    if not material.is_active:
+        raise HTTPException(400, "原材料已停用，不能更正出入库日志")
+    log = db.scalar(select(MaterialDailyLog).where(MaterialDailyLog.id == log_id).with_for_update())
+    if not log:
+        raise HTTPException(404, "出入库日志不存在")
+    latest = db.scalar(select(MaterialDailyLogCorrection).where(MaterialDailyLogCorrection.log_id == log_id)
+                       .order_by(MaterialDailyLogCorrection.id.desc()).limit(1))
+    current = log_out(log, latest)
+    if payload.edit_version != current["edit_version"]:
+        raise HTTPException(409, "该日志已被其他人编辑，请重新打开后再保存")
+    note = payload.note.strip()
+    if (payload.business_date, payload.inbound_change, payload.outbound_change, note) == (
+        current["business_date"], current["inbound_change"], current["outbound_change"], current["note"]
+    ):
+        db.rollback()
+        return current
+    changes = defaultdict(lambda: [Decimal(0), Decimal(0)])
+    changes[current["business_date"]][0] -= current["inbound_change"]
+    changes[current["business_date"]][1] -= current["outbound_change"]
+    changes[payload.business_date][0] += payload.inbound_change
+    changes[payload.business_date][1] += payload.outbound_change
+    changes = {day: values for day, values in changes.items() if any(values)}
+    entries = {entry.business_date: entry for entry in db.scalars(select(MaterialDailyEntry).where(MaterialDailyEntry.material_id == material_id))}
+    for day, (incoming, outgoing) in changes.items():
+        entry = entries.get(day)
+        new_in = (entry.inbound if entry else Decimal(0)) + incoming
+        new_out = (entry.outbound if entry else Decimal(0)) + outgoing
+        if new_in < 0 or new_out < 0:
+            raise HTTPException(400, f"更正后 {day} 的日入库或日出库数量为负数，请先核对该日期其他变更记录")
+        if max(new_in, new_out) >= Decimal("10000000000000000"):
+            raise HTTPException(400, "更正后日出入库数量超出允许范围")
+    delta = sum((incoming - outgoing for incoming, outgoing in changes.values()), Decimal(0))
+    if not 0 <= material.stock + delta < Decimal("10000000000000000"):
+        raise HTTPException(400, "更正后当前库存不足或超出允许范围")
+    if changes:
+        timeline = movements(db, material_id)[material_id]
+        for entry in entries.values():
+            timeline[entry.business_date][0] += entry.inbound
+            timeline[entry.business_date][1] += entry.outbound
+        balance = material.stock - sum((i - o for i, o in timeline.values()), Decimal(0))
+        for day, (incoming, outgoing) in changes.items():
+            timeline[day][0] += incoming; timeline[day][1] += outgoing
+        for day, (incoming, outgoing) in sorted(timeline.items()):
+            balance += incoming - outgoing
+            if day >= min(changes) and balance < 0:
+                raise HTTPException(400, f"更正后 {day} 的结余不足，请先核对入库日期和数量")
+        for day, (incoming, outgoing) in changes.items():
+            entry = entries.get(day)
+            if entry is None:
+                entry = MaterialDailyEntry(material_id=material_id, business_date=day, inbound=0, outbound=0, version=0)
+                db.add(entry)
+            entry.inbound += incoming; entry.outbound += outgoing; entry.version += 1
+        material.stock += delta
+    correction = MaterialDailyLogCorrection(
+        log_id=log.id, old_business_date=current["business_date"], business_date=payload.business_date,
+        old_inbound_change=current["inbound_change"], inbound_change=payload.inbound_change,
+        old_outbound_change=current["outbound_change"], outbound_change=payload.outbound_change,
+        old_note=current["note"], note=note, balance_after=material.stock, created_by=user.id, operator_name=user.name,
+    )
+    db.add(correction)
+    db.commit()
+    return log_out(log, correction)

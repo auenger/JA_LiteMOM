@@ -7,7 +7,8 @@ export interface MenuSettings { groups: Array<{ label: string; items: Array<{ pa
 export const defaultMenuGroups: MenuGroup[] = [
   {
     label: '总览',
-    items: [{ path: '/dashboard', label: '工作台', icon: 'grid', permission: 'dashboard:view' }],
+    items: [{ path: '/dashboard', label: '工作台', icon: 'grid', permission: 'dashboard:view' },
+      { path: '/factory-twin-settings', label: '数字孪生配置', icon: 'settings', permission: 'factory_twin:configure' }],
   },
   {
     label: '基础信息',
@@ -46,6 +47,7 @@ export const defaultMenuGroups: MenuGroup[] = [
       { path: '/coding', label: '抄码记录', icon: 'qr-code', permission: 'coding:view' },
       { path: '/bottle-quality', label: '质量分类库', icon: 'tick', permission: 'inspection:view' },
       { path: '/bottle-zones', label: '钢瓶库存', icon: 'chest', permission: 'bottle_zones:view' },
+      { path: '/good-stocktaking', label: '良品库盘点', icon: 'clipboard', permission: 'bottle_zones:view' },
       { path: '/monthly-inventory', label: '月度盘点', icon: 'clipboard', permission: 'monthly_inventory:view' },
       { path: '/daily-inventory', label: '日度盘点', icon: 'clipboard', permission: 'daily_inventory:view' },
     ],

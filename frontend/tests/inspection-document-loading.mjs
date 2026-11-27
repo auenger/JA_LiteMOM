@@ -52,6 +52,30 @@ try {
   await page.waitForSelector('.document-detail .el-loading-mask', { visible: true })
   await page.waitForFunction(() => document.querySelector('.document-detail h2')?.textContent === 'JY20260912')
   await page.waitForSelector('.document-detail .el-loading-mask', { hidden: true })
+  for (const width of [1440, 1024, 760, 390]) {
+    await page.setViewport({ width, height: 1000 })
+    await page.waitForFunction(() => !document.querySelector('.app-shell')?.getAnimations().length)
+    const layout = await page.$eval('.detail-header', (header) => {
+      const groups = Array.from(header.querySelectorAll('.detail-action-group'))
+      const buttons = Array.from(header.querySelectorAll('button'))
+      return {
+        groups: groups.map((group) => group.getAttribute('aria-label')),
+        buttonCount: buttons.length,
+        contained: buttons.every((button) => {
+          const bounds = button.getBoundingClientRect()
+          const parent = button.closest('.detail-action-buttons').getBoundingClientRect()
+          return bounds.left >= parent.left - 1 && bounds.right <= parent.right + 1
+            && bounds.top >= parent.top - 1 && bounds.bottom <= parent.bottom + 1
+        }),
+        consistent: buttons.every((button) => Math.round(button.getBoundingClientRect().height) === 32 && getComputedStyle(button).marginLeft === '0px'),
+      }
+    })
+    assert.deepEqual(layout.groups, ['导出与编码', '单据操作'])
+    assert.equal(layout.buttonCount, 10)
+    assert.ok(layout.contained, `${width}px 下按钮不应超出分组`)
+    assert.ok(layout.consistent, `${width}px 下按钮高度和间距应一致`)
+  }
+  await page.setViewport({ width: 1440, height: 1000 })
   const renderedRows = await page.$$eval('.document-detail .el-table__body-wrapper tbody tr', (rows) => rows.length)
   assert.equal(renderedRows, 50)
   const totalText = await page.$eval('.document-detail .table-pagination', (element) => element.textContent)
@@ -72,12 +96,12 @@ try {
   await page.waitForFunction(() => !document.querySelector('.el-dialog'))
   assert.equal(editPayloads[1].manufacture_date, '2023-07-01')
   await page.evaluate(() => { HTMLAnchorElement.prototype.click = () => {} })
-  await page.$$eval('.detail-header button', (buttons) => buttons.find((button) => button.textContent?.includes('导出未被驳回'))?.click())
+  await page.$$eval('.detail-header button', (buttons) => buttons.find((button) => button.textContent?.includes('合格且未被驳回'))?.click())
   await page.waitForSelector('.el-dialog', { visible: true })
   await page.$$eval('.el-dialog__footer button', (buttons) => buttons.find((button) => button.textContent?.includes('导出 Word'))?.click())
   await page.waitForSelector('.document-detail .el-loading-mask', { visible: true })
   await page.waitForSelector('.document-detail .el-loading-mask', { hidden: true })
-  console.log('检验单详情加载、分页、年月输入和批量报告加载提示通过')
+  console.log('检验单按钮分组与响应式排列、详情加载、分页、年月输入和批量报告加载提示通过')
 } finally {
   await browser.close()
 }

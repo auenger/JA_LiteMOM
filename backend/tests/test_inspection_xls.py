@@ -130,3 +130,13 @@ def test_selected_date_controls_age_boundary_and_overrides_stored_next_date():
     workbook, _ = render_inspection_xls(document, "full", chosen_date)
     sheet = _sheet(workbook)
     assert [sheet.cell_value(row, 7) for row in range(2, sheet.nrows)] == ["2031.09.13"] * 5
+
+
+def test_bad_quality_stays_in_full_data_but_is_excluded_from_qualified_exports():
+    good=_line(1,date(2025,1,1));bad=_line(2,date(2025,1,1));bad.inspection_result='BAD'
+    document=_document();document.lines=[good,bad]
+    _, full_quantity=render_inspection_xls(document,'full')
+    _, qualified_quantity=render_inspection_xls(document,'verified')
+    assert full_quantity==2 and qualified_quantity==1
+    older,within=split_inspection_lines_by_age(document)
+    assert [line.body_code for line in older+within]==[good.body_code]

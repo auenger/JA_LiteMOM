@@ -470,6 +470,8 @@ class BottleCodingUpdate(BaseModel):
 
 
 class BottleOut(ORMModel):
+    outbound_id: int | None = None
+    outbound_origin_zone: str | None = None
     coding_customer_id: int | None = None
     effective_coding_customer_id: int
     coding_customer_name: str
@@ -494,6 +496,7 @@ class BottleOut(ORMModel):
     returned_to_customer: bool | None = None
     inspection_document_status: str = "UNINSPECTED"
     inspection_document_no: str | None = None
+    scrap_report_id: int | None = None
 
 
 class CodingReviewPageOut(PageOut[BottleOut]):
@@ -534,15 +537,25 @@ class InspectionDocumentCreate(BaseModel):
 
 
 class InspectionDocumentGenerate(BaseModel):
+    spec_ids: list[int] | None = Field(default=None, min_length=1, max_length=200)
     inspection_date: date | None = None
     inspection_dates: list[date] | None = Field(default=None, min_length=1, max_length=31)
     document_date: date | None = None
+    customer_id: int | None = Field(default=None, ge=1)
 
     @model_validator(mode="after")
     def validate_dates(self):
+        if self.spec_ids is not None:
+            if any(value < 1 for value in self.spec_ids):
+                raise ValueError("请选择有效的瓶子规格")
+            self.spec_ids = sorted(set(self.spec_ids))
+            if self.inspection_dates is None:
+                raise ValueError("按规格生成请同时选择客户和日期列表")
         if (self.inspection_date is None) == (self.inspection_dates is None):
             raise ValueError("请选择一个日期或多个日期")
         if self.inspection_dates:
+            if self.customer_id is None:
+                raise ValueError("请选择客户")
             if self.document_date is None:
                 raise ValueError("请选择检验单日期")
             self.inspection_dates = sorted(set(self.inspection_dates))
@@ -550,6 +563,8 @@ class InspectionDocumentGenerate(BaseModel):
                 raise ValueError("请选择同一月份内的日期")
         elif self.document_date is not None:
             raise ValueError("单日兼容模式不能另行指定检验单日期")
+        elif self.customer_id is not None:
+            raise ValueError("按客户生成请使用日期列表")
         return self
 
 
@@ -567,7 +582,15 @@ class InspectionDocumentLineUpdate(BaseModel):
     spec_id: int | None = Field(default=None, ge=1)
 
 
+class InspectionDocumentLineQualityUpdate(BaseModel):
+    zone: Literal["BAD", "SCRAP"]
+    expected_zone: Literal["GOOD", "BAD", "SCRAP"]
+    note: str | None = Field(default=None, max_length=500)
+
+
 class InspectionDocumentLineOut(ORMModel):
+    stock_bottle_id: int | None = None
+    stock_zone: str | None = None
     id: int
     bottle_id: int | None
     source_line_id: int | None
@@ -608,6 +631,7 @@ class InspectionDocumentSummaryOut(ORMModel):
 
 
 class InspectionDocumentOut(InspectionDocumentSummaryOut):
+    generation_spec_ids: list[int] | None = None
     lines: list[InspectionDocumentLineOut]
     export_dates: dict[str, date]
 
@@ -708,6 +732,10 @@ class UnverifiedBottleOut(ORMModel):
     updated_at: datetime
 
 
+class UnverifiedBottleReviewPageOut(PageOut[UnverifiedBottleOut]):
+    suspect_count: int
+
+
 class BottleOutboundLineCreate(BaseModel):
     spec_id: int
     quantity: int = Field(default=0, ge=0)
@@ -715,11 +743,26 @@ class BottleOutboundLineCreate(BaseModel):
     bad_quantity: int = Field(default=0, ge=0)
     temporary_quantity: int = Field(default=0, ge=0)
     scrap_quantity: int = Field(default=0, ge=0)
+    inspected_scrap_quantity: int = Field(default=0, ge=0)
+    temporary_scrap_quantity: int | None = Field(default=None, ge=0)
     bad_bottle_ids: list[int] = Field(default_factory=list)
     scrap_bottle_ids: list[int] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def normalize_quantities(self):
+        # Legacy clients selecting scrap IDs still identify inspected scrap explicitly.
+        if self.scrap_bottle_ids and not self.inspected_scrap_quantity:
+            self.inspected_scrap_quantity = len(self.scrap_bottle_ids)
+        if self.temporary_scrap_quantity is not None:
+            total = self.temporary_scrap_quantity + self.inspected_scrap_quantity
+            if self.scrap_quantity not in (0, total):
+                raise ValueError("报废总数与两类报废数量不一致")
+            self.scrap_quantity = total
+        elif "scrap_quantity" not in self.model_fields_set:
+            self.scrap_quantity = self.inspected_scrap_quantity
+        if self.inspected_scrap_quantity > self.scrap_quantity:
+            raise ValueError("检后报废数量不能超过报废总数")
+        self.temporary_scrap_quantity = self.scrap_quantity - self.inspected_scrap_quantity
         category_total = self.good_quantity + self.bad_quantity + self.temporary_quantity + self.scrap_quantity
         if category_total <= 0:
             if self.quantity <= 0:
@@ -731,8 +774,8 @@ class BottleOutboundLineCreate(BaseModel):
             raise ValueError("同一瓶子不能重复选择")
         if self.bad_bottle_ids and len(self.bad_bottle_ids) != self.bad_quantity:
             raise ValueError("已选不良品瓶数必须与不良品出库数量一致")
-        if self.scrap_bottle_ids and len(self.scrap_bottle_ids) != self.scrap_quantity:
-            raise ValueError("已选报废瓶数必须与报废出库数量一致")
+        if len(self.scrap_bottle_ids) != self.inspected_scrap_quantity:
+            raise ValueError("检后报废必须选择对应数量的瓶子")
         return self
 
 
@@ -762,7 +805,17 @@ class BottleOutboundCreate(BaseModel):
         return self
 
 
-class BottleOutboundLineOut(ORMModel, BottleOutboundLineCreate):
+class BottleOutboundLineOut(ORMModel):
+    spec_id: int
+    quantity: int
+    good_quantity: int
+    bad_quantity: int
+    temporary_quantity: int
+    scrap_quantity: int
+    temporary_scrap_quantity: int
+    inspected_scrap_quantity: int
+    bad_bottle_ids: list[int] = Field(default_factory=list)
+    scrap_bottle_ids: list[int] = Field(default_factory=list)
     id: int
     spec_name: str
     good_adjustment_quantity: int
@@ -791,6 +844,7 @@ class BottleInventoryAdjustmentCreate(BaseModel):
 
 
 class BottleInventoryAdjustmentOut(ORMModel, BottleInventoryAdjustmentCreate):
+    scrap_stock_kind: str
     id: int
     spec_name: str
     created_by: int
@@ -855,3 +909,19 @@ class BottleOutboundOut(ORMModel):
     voided_by: int | None
     voided_by_name: str | None
     voided_at: datetime | None
+
+
+class GoodStocktakingRow(BaseModel):
+    source_id: int = Field(strict=True)
+    source_name: str
+    source_active: bool | None
+    spec_id: int = Field(strict=True)
+    spec_name: str
+    spec_active: bool | None
+    book_quantity: int = Field(gt=0, le=9007199254740991, strict=True)
+
+
+class GoodStocktakingOut(BaseModel):
+    business_date: date
+    generated_at: datetime
+    rows: list[GoodStocktakingRow]

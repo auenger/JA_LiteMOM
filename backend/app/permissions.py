@@ -1,4 +1,5 @@
 PERMISSIONS = [
+    {"group": "数字孪生", "items": [("factory_twin:configure", "配置区域关联与历史锚点")]},
     {"group": "日度盘点", "items": [("daily_inventory:view", "查询"), ("daily_inventory:update", "修改盘点值")]},
     {"group": "出入库日志", "items": [("material_daily_logs:view", "查询")]},
     {"group": "瓶子生命周期", "items": [("bottle_lifecycle:view", "查询"), ("bottle_lifecycle:update", "修改瓶子状态"), ("bottle_lifecycle:restore", "纠正出库关联")]},

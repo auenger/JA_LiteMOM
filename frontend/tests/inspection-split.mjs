@@ -41,7 +41,7 @@ try {
       histories.push(history)
       json({ source, target, history })
     } else if (/\/api\/inspection-documents\/\d+$/.test(path)) json(documents.find(item => item.id === Number(path.split('/').at(-1))))
-    else if (path === '/api/bottles') json({ items: [{ id: 1, source_id: 1, effective_coding_customer_id: 3, coding_customer_name: customers[2].name, body_code: 'SPLIT-1', coding_date: '2026-10-06', spec_id: 1, zone: 'GOOD', inspection_document_status: 'INSPECTED' }], total: 1 })
+    else if (path === '/api/coding/review-bottles') json({ items: [{ id: 1, source_id: 1, effective_coding_customer_id: 3, coding_customer_name: customers[2].name, body_code: 'SPLIT-1', coding_date: '2026-10-06', spec_id: 1, zone: 'GOOD', inspection_document_status: 'INSPECTED' }], total: 1, suspect_count: 1 })
     else if (path === '/api/coding/summary') json({ total: 1, items: [{ user_name: '超级管理员', spec_name: '15kg', customer_name: customers[2].name, quantity: 1 }] })
     else if (path.startsWith('/api/')) json({})
     else request.continue()

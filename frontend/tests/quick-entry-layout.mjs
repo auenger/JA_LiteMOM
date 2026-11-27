@@ -13,11 +13,12 @@ try {
   await page.setViewport({ width: 375, height: 812, deviceScaleFactor: 1 })
   const user = { id: 1, username: 'test', name: '测试员', is_active: true, is_superadmin: true, permissions: [] }
   await page.setRequestInterception(true)
+  const savedCodes = []
   page.on('request', (request) => {
     const path = new URL(request.url()).pathname
     if (path === '/api/auth/me') request.respond({ status: 200, contentType: 'application/json', body: JSON.stringify(user) })
     else if (path === '/api/options') request.respond({ status: 200, contentType: 'application/json', body: JSON.stringify({
-      sources: [], manufacturers: [], specs: [{ id: 1, name: '15kg', sort_order: 1, is_default: true, is_active: true }],
+      sources: [{ id: 1, name: '测试单位', sort_order: 1, is_default: true, is_active: true }], manufacturers: [], specs: [{ id: 1, name: '15kg', sort_order: 1, is_default: true, is_active: true }],
       code_prefixes: [{ id: 1, name: '常用前缀', value: '055' }],
       inspection_notes: [{ id: 1, name: '正常', value: '正常' }],
       date_presets: [{ id: 1, name: '去年生产', value: '2025.09' }],
@@ -27,6 +28,11 @@ try {
       batches: { items: [{ id: 1, remaining: 10, specs: [{ spec_id: 1, spec_name: '15kg', remaining: 10 }] }] },
     }) })
     else if (path === '/api/coding/summary') request.respond({ status: 200, contentType: 'application/json', body: JSON.stringify({ total: 0, items: [] }) })
+    else if (path === '/api/quick-entry') {
+      const payload = JSON.parse(request.postData())
+      savedCodes.push(payload.body_code)
+      request.respond({ status: 201, contentType: 'application/json', body: JSON.stringify({ ...payload, id: savedCodes.length, coding_sequence: savedCodes.length }) })
+    }
     else if (path.startsWith('/api/')) request.respond({ status: 200, contentType: 'application/json', body: '{}' })
     else request.continue()
   })
@@ -86,11 +92,55 @@ try {
   assert.equal(selection.value, '055111111111')
   assert.equal(selection.start, 0)
   assert.equal(selection.end, selection.value.length)
-  await page.keyboard.type('ABCDEFGHIJKLMN')
-  await page.waitForSelector('.code-length-warning')
-  assert.match(await page.$eval('.code-length-warning', element => element.textContent), /超过 13 位.*仍可正常保存.*当前 14 位/)
-  assert.equal(await page.$$('.quick-fields .el-form-item__error').then(elements => elements.length), 0)
-  console.log('快捷抄码手机端生产日期默认提醒及超过 13 位仅提醒通过')
+  for (const length of [11, 13, 14, 20]) {
+    await page.$eval(codeSelector, (input, length) => { input.value = '1'.repeat(length); input.dispatchEvent(new Event('input', { bubbles: true })) }, length)
+    await page.waitForSelector('.code-length-error')
+    assert.equal(await page.$eval('.quick-submit', button => button.disabled), true)
+    await page.focus(codeSelector)
+    await page.keyboard.press('Enter')
+    await new Promise(resolve => setTimeout(resolve, 100))
+    assert.equal(savedCodes.length, 0)
+  }
+  await page.$eval(codeSelector, input => { input.value = '055240000001'; input.dispatchEvent(new Event('input', { bubbles: true })) })
+  await page.waitForFunction(() => document.querySelector('.code-length-error')?.textContent.includes('生产年份'))
+  assert.equal(await page.$eval('.quick-submit', button => button.disabled), true)
+  await page.keyboard.press('Enter')
+  assert.equal(savedCodes.length, 0)
+  await page.$eval(codeSelector, input => { input.value = '055250000001'; input.dispatchEvent(new Event('input', { bubbles: true })) })
+  await page.waitForFunction(() => !document.querySelector('.quick-submit').disabled)
+  for (const length of [1, 9, 10, 12]) {
+    await page.$eval(codeSelector, (input, length) => { input.value = '2'.repeat(length); input.dispatchEvent(new Event('input', { bubbles: true })) }, length)
+    await page.waitForFunction(() => !document.querySelector('.quick-submit').disabled)
+    assert.equal(await page.$$('.code-length-warning').then(elements => elements.length), length <= 10 ? 1 : 0)
+    if (length < 10) assert.match(await page.$eval('.code-length-warning', element => element.textContent), /少于 10 位.*仍可正常保存/)
+    if (length === 10) {
+      assert.match(await page.$eval('.code-length-warning', element => element.textContent), /编号为 10 位.*仍可正常保存/)
+      await page.focus(codeSelector)
+      await page.keyboard.press('Enter')
+    } else await page.click('.quick-submit')
+    await page.waitForFunction(() => document.querySelector('input[aria-label="瓶身编号"]').value === '')
+    await page.waitForSelector('.quick-entry-page .el-loading-mask', { hidden: true })
+    await page.waitForFunction(() => document.querySelector('.quick-submit').textContent.includes('抄码并继续'))
+    assert.equal(savedCodes.at(-1), '2'.repeat(length))
+  }
+  // 半角中横杠保留并参与原有位数与年份校验，其他字符仍过滤。
+  await page.$$eval('.shortcut-row button', buttons => buttons.find(button => button.textContent.includes('2025.09'))?.click())
+  for (const code of ['ABC25-12345', 'ABC25-1234567']) {
+    await page.$eval(codeSelector, (input, value) => { input.value = value; input.dispatchEvent(new Event('input', { bubbles: true })) }, code)
+    await page.waitForFunction(value => document.querySelector('input[aria-label="瓶身编号"]').value === value && document.querySelector('.quick-submit').disabled, {}, code)
+    assert.match(await page.$eval('.code-length-error', element => element.textContent), /编号/)
+  }
+  await page.$eval(codeSelector, input => { input.value = 'ABC24-123456'; input.dispatchEvent(new Event('input', { bubbles: true })) })
+  await page.waitForFunction(() => document.querySelector('.code-length-error')?.textContent.includes('生产年份'))
+  await page.$eval(codeSelector, input => { input.value = 'abc25-12 34/56'; input.dispatchEvent(new Event('input', { bubbles: true })) })
+  await page.waitForFunction(() => document.querySelector('input[aria-label="瓶身编号"]').value === 'ABC25-123456' && !document.querySelector('.quick-submit').disabled)
+  await page.focus(codeSelector)
+  await page.keyboard.press('Enter')
+  await page.waitForFunction(() => document.querySelector('input[aria-label="瓶身编号"]').value === '')
+  assert.equal(savedCodes.at(-1), 'ABC25-123456')
+  assert.equal(savedCodes.length, 5)
+  console.log('快捷抄码位数拦截、回车拦截、短码警告、10 位回车保存及中横杠保留通过')
+
 } finally {
   await browser.close()
 }

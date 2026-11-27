@@ -35,3 +35,10 @@ artifacts/
 .vscode/
 .coverage
 htmlcov/
+.collaborator
+
+# Local agent workspaces and generated acceptance evidence stay off Git.
+.agent_context/
+.archify/
+/docs/features/good-stocktaking/evidence/
+/docs/features/good-stocktaking/stage4-evidence.zip

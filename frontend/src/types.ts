@@ -180,6 +180,8 @@ export interface QuickConfig {
 }
 
 export interface Bottle {
+  outbound_id?: number | null
+  outbound_origin_zone?: 'GOOD' | 'BAD' | 'SCRAP' | null
   coding_customer_id?: number | null
   effective_coding_customer_id?: number
   coding_customer_name?: string
@@ -204,6 +206,7 @@ export interface Bottle {
   inspection_note?: string
   inspection_document_status?: 'INSPECTED' | 'UNINSPECTED'
   inspection_document_no?: string
+  scrap_report_id?: number | null
 }
 
 export interface BottleOutboundLine {
@@ -215,6 +218,8 @@ export interface BottleOutboundLine {
   bad_quantity: number
   temporary_quantity: number
   scrap_quantity: number
+  temporary_scrap_quantity: number
+  inspected_scrap_quantity: number
   bad_bottle_ids?: number[]
   scrap_bottle_ids?: number[]
   selected_bottles?: Array<{ id: number; bottle_id?: number; body_code: string; origin_zone: 'BAD' | 'SCRAP'; is_active: boolean; inspection_note?: string }>
@@ -239,4 +244,20 @@ export interface BottleOutbound {
   updated_at: string
   posted_at?: string
   voided_at?: string
+}
+
+
+export interface GoodStocktakingRow {
+  source_id: number
+  source_name: string
+  source_active: boolean | null
+  spec_id: number
+  spec_name: string
+  spec_active: boolean | null
+  book_quantity: number
+}
+export interface GoodStocktakingSnapshot {
+  business_date: string
+  generated_at: string
+  rows: GoodStocktakingRow[]
 }
